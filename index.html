@@ -13794,7 +13794,9 @@ self.addEventListener('message', async (e) => {
       }
       out.push('LocalMind keeps waiting and starts as soon as a seed appears.');
       const repo = parsed && parsed.kind === 'magnet' ? torrentHfRepo(parsed.webSeeds) : null;
-      if (repo) out.push(/onnx/i.test(repo) ? `To load it now, paste ${repo} into this box: it is the same model on Hugging Face.` : `The same files are on Hugging Face at huggingface.co/${repo}; paste a .gguf file's link from there to load it now.`);
+      if (repo) out.push(/onnx/i.test(repo) ? `To load it now, paste ${repo} into this box: it is the same model on Hugging Face.`
+        : /gguf/i.test(repo) ? `The same files are on Hugging Face at huggingface.co/${repo}; paste a .gguf file's link from there to load it now.`
+        : `The same files are on Hugging Face at huggingface.co/${repo}. LocalMind loads GGUF and ONNX builds, so look for this model's -GGUF or -ONNX repository to load it now.`);
       return out.join(' ');
     }
     // Shown when a download has made no progress for 30 s.

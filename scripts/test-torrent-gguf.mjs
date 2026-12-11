@@ -81,7 +81,8 @@ assert.match(torrentStallHint(bare, 'https:'), /plain http:\/\//);
 assert.doesNotMatch(torrentStallHint(bare, 'http:'), /plain http/);
 assert.doesNotMatch(torrentStallHint(pf, 'https:'), /neither/, 'xs= lets it start');
 assert.match(torrentStallHint(bare, 'https:'), /^No seeds found yet/, 'the message leads with no seeds');
-assert.match(torrentStallHint(pf, 'https:'), /huggingface\.co\/LiquidAI\/LFM2\.5-350M; paste a \.gguf/, 'a pirateface magnet names its Hugging Face repository');
+assert.match(torrentStallHint(pf, 'https:'), /huggingface\.co\/LiquidAI\/LFM2\.5-350M\. LocalMind loads GGUF and ONNX builds/, 'a pirateface magnet names its Hugging Face repository');
+assert.match(torrentStallHint(parseTorrentInput('magnet:?xt=urn:btih:74271c7f4cea3a5149eafd4bc13b248cbaf988ef&ws=https%3A%2F%2Fpirateface.co%2Fapi%2Fws%2FQwen%2FQwen3-0.6B-GGUF%2Fabc%2F'), 'https:'), /Qwen3-0\.6B-GGUF; paste a \.gguf file's link/);
 const pfOnnx = parseTorrentInput('magnet:?xt=urn:btih:74271c7f4cea3a5149eafd4bc13b248cbaf988ef&ws=https%3A%2F%2Fpirateface.co%2Fapi%2Fws%2FLiquidAI%2FLFM3-1.7B-ONNX%2Fabc%2F');
 assert.match(torrentStallHint(pfOnnx, 'https:'), /paste LiquidAI\/LFM3-1\.7B-ONNX into this box/);
 assert.equal(torrentNoSeedLine({ name: 'm.gguf', done: 52428800, total: 104857600, peers: 0 }),
