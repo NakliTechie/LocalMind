@@ -2779,9 +2779,9 @@
           <div style="font-size:0.75rem;color:var(--gray-500);margin-top:2px">Hy-Memory 30B-A3B is Tencent&rsquo;s model trained only to write memories; on Tencent&rsquo;s memory tests it scores above Claude Opus 5. It runs in the background next to your chat model, streaming its experts from this browser&rsquo;s storage. The first write downloads it once (~32 GB of disk); it unloads from the GPU after 5 idle minutes. A tech demo: in LocalMind&rsquo;s 10-conversation test it matched Ternary Bonsai 2 27B writing its own memories on facts (15 of 15) and recall (8 of 8), handled one more change, stored more off-topic items, and took about 4 minutes per write.</div>
         </div>
         <div class="settings-divider" data-tab="models">
-          <label>Custom models <span style="font-weight:400;color:var(--gray-500)">(HF ONNX repo, a GGUF URL, or a local .gguf file)</span></label>
+          <label>Custom models <span style="font-weight:400;color:var(--gray-500)">(HF ONNX repo, a GGUF URL, a GGUF torrent, or a local .gguf file)</span></label>
           <div style="display:flex;gap:6px;margin-top:4px">
-            <input type="text" id="customModelInput" class="settings-input" placeholder="owner/repo (ONNX) or https://…/model.gguf" style="flex:1">
+            <input type="text" id="customModelInput" class="settings-input" placeholder="owner/repo (ONNX), https://…/model.gguf, or a magnet: link" style="flex:1">
             <button class="btn-icon" id="customModelAddBtn">Add</button>
           </div>
           <div style="display:flex;gap:6px;margin-top:6px;align-items:center;flex-wrap:wrap">
@@ -2794,6 +2794,10 @@
           <div style="font-size:0.7rem;color:var(--gray-500);margin-top:4px;line-height:1.5">
             Must be a Hugging Face repo with ONNX files under <code>onnx/</code>. Multimodal
             custom models are not yet supported. Added models appear in the model selector.
+            A magnet link or <code>.torrent</code> URL (or a .torrent file picked with the button above) loads the
+            torrent&rsquo;s GGUF. The tab can reach only WebRTC peers (WebTorrent clients) and the magnet&rsquo;s web
+            seeds (<code>ws=</code>), not ordinary BitTorrent clients. The file stays in this browser&rsquo;s storage,
+            and the tab shares it with other browser peers while it is open.
           </div>
         </div>
         <div class="settings-divider" data-tab="models">
@@ -13438,7 +13442,8 @@ self.addEventListener('message', async (e) => {
     }
 
     function saveCustomModelsToStorage() {
-      const custom = Object.values(MODELS).filter(m => m.custom);
+      // localFile is a File (a torrent model's OPFS copy): it does not survive JSON, so it is never saved.
+      const custom = Object.values(MODELS).filter(m => m.custom).map(({ localFile, ...m }) => m);
       try { localStorage.setItem('lm_custom_models', JSON.stringify(custom)); } catch {}
     }
 
@@ -13586,6 +13591,7 @@ self.addEventListener('message', async (e) => {
         setCustomStatus('cannot remove — this model is currently loaded. Switch to another first.', 'err');
         return;
       }
+      if (MODELS[id].torrent) deleteTorrentFiles(MODELS[id].torrent);
       delete MODELS[id];
       const opt = Array.from(modelSelect.options).find(o => o.value === id);
       if (opt) opt.remove();
@@ -13621,6 +13627,15 @@ self.addEventListener('message', async (e) => {
       const id = customModelInput.value.trim();
       if (!id) { setCustomStatus('enter a model id or GGUF URL', 'err'); return; }
       if (MODELS[id]) { setCustomStatus('already added', 'err'); return; }
+      let torrentInput = null;
+      try { torrentInput = parseTorrentInput(id); } catch (e) { setCustomStatus('Failed: ' + e.message, 'err'); return; }
+      if (torrentInput) {
+        customModelAddBtn.disabled = true;
+        try { await handleAddTorrent(id, torrentInput); }
+        catch (e) { setCustomStatus('Torrent failed: ' + (e.message || e), 'err'); }
+        finally { customModelAddBtn.disabled = false; }
+        return;
+      }
       // A direct .gguf URL → wllama backend; an owner/repo id → HF ONNX probe.
       const isGguf = /^https?:\/\/.+\.gguf$/i.test(id);
       customModelAddBtn.disabled = true;
@@ -13693,8 +13708,240 @@ self.addEventListener('message', async (e) => {
     }
     // END LOCAL-GGUF-SSD
 
+    // TORRENT-GGUF: pure helpers for loading a GGUF from a magnet link or a .torrent URL (node-tested by
+    // scripts/test-torrent-gguf.mjs). A browser tab reaches only WebRTC peers (other WebTorrent clients) and
+    // HTTP web seeds (the magnet's ws= links); it cannot reach ordinary TCP/UDP BitTorrent peers.
+    const TORRENT_WEBRTC_TRACKERS = ['wss://tracker.webtorrent.dev', 'wss://tracker.openwebtorrent.com'];
+    function base32ToHex(s) {
+      const A = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+      let bits = '';
+      for (const c of s.toUpperCase()) { const v = A.indexOf(c); if (v < 0) return null; bits += v.toString(2).padStart(5, '0'); }
+      let hex = '';
+      for (let i = 0; i + 4 <= bits.length; i += 4) hex += parseInt(bits.slice(i, i + 4), 2).toString(16);
+      return hex;
+    }
+    // → { kind: 'magnet', infoHash, name, trackers, webSeeds } | { kind: 'url', url } | null when the input is not a torrent.
+    function parseTorrentInput(input) {
+      const s = String(input || '').trim();
+      if (/^magnet:\?/i.test(s)) {
+        const q = new URLSearchParams(s.slice(s.indexOf('?') + 1));
+        let infoHash = null;
+        for (const xt of q.getAll('xt')) {
+          const m = /^urn:btih:([0-9a-f]{40}|[a-z2-7]{32})$/i.exec(xt);
+          if (m) { infoHash = m[1].length === 40 ? m[1].toLowerCase() : base32ToHex(m[1]); break; }
+        }
+        if (!infoHash) throw new Error('this magnet link has no BitTorrent v1 info hash (xt=urn:btih:…)');
+        return { kind: 'magnet', infoHash, name: q.get('dn') || '', trackers: q.getAll('tr'), webSeeds: q.getAll('ws') };
+      }
+      if (/^https?:\/\/\S+\.torrent(\?\S*)?$/i.test(s)) return { kind: 'url', url: s };
+      return null;
+    }
+    // The torrent's model file: the only .gguf, else the first shard of a split GGUF, else the largest .gguf that is
+    // not a vision projector (mmproj). files: [{ name, path, length }]. Returns the index, or -1.
+    function pickTorrentGguf(files) {
+      const gg = files.map((f, i) => ({ f, i })).filter(({ f }) => /\.gguf$/i.test(f.name));
+      if (!gg.length) return -1;
+      const main = gg.filter(({ f }) => !/mmproj/i.test(f.name));
+      const pool = main.length ? main : gg;
+      const first = pool.find(({ f }) => /-00001-of-\d{5}\.gguf$/i.test(f.name));
+      if (first) return first.i;
+      return pool.reduce((a, b) => (b.f.length > a.f.length ? b : a)).i;
+    }
+    function torrentStatusLine({ name, done, total, speed, peers, webSeeds }) {
+      const pct = total ? Math.floor((done / total) * 100) : 0;
+      const mb = (n) => (n / 1048576).toFixed(n >= 1073741824 ? 0 : 1);
+      const eta = speed > 0 ? Math.ceil((total - done) / speed) : null;
+      const etaTxt = eta == null ? '' : eta >= 3600 ? ` · ${Math.floor(eta / 3600)} h ${Math.ceil((eta % 3600) / 60)} min left` : eta >= 60 ? ` · ${Math.ceil(eta / 60)} min left` : ` · ${eta} s left`;
+      const src = `${peers} peer${peers === 1 ? '' : 's'}${webSeeds ? ` + ${webSeeds} web seed${webSeeds === 1 ? '' : 's'}` : ''}`;
+      return `Torrent: ${name} · ${pct}% (${mb(done)} of ${mb(total)} MB) · ${mb(speed)} MB/s from ${src}${etaTxt}`;
+    }
+    // END TORRENT-GGUF
+
+    // Torrent driver (page only: WebRTC does not exist in workers). WebTorrent 3 loads on first use, and in this
+    // browser writes the torrent's files into OPFS under localmind-torrents/<torrent name - hash8>/, so a
+    // finished model is a disk-backed File that survives reloads. The tab keeps seeding it while it stays open.
+    const WEBTORRENT_URL = 'https://cdn.jsdelivr.net/npm/webtorrent@3.0.21/dist/webtorrent.min.js';
+    const FSA_CHUNK_STORE_URL = 'https://cdn.jsdelivr.net/npm/fsa-chunk-store@1.3.0/+esm';
+    let __wtClient = null;
+    let __wtStore = null;
+    async function torrentClient() {
+      if (!__wtClient) {
+        __wtClient = (async () => {
+          const [{ default: WebTorrent }, { default: FSAChunkStore }] = await Promise.all([import(WEBTORRENT_URL), import(FSA_CHUNK_STORE_URL)]);
+          // WebTorrent 3.0.21 hands its File objects to the OPFS store, and their stream() method shadows the store's
+          // own `file.stream` writer slot, so the first piece fails with "….write is not a function". Plain records fix it.
+          __wtStore = class extends FSAChunkStore {
+            constructor(len, opts) { super(len, { ...opts, files: opts.files && opts.files.map((f) => ({ path: f.path, length: f.length, offset: f.offset })) }); }
+          };
+          const c = new WebTorrent();
+          c.on('error', (e) => console.warn('[torrent]', e && e.message ? e.message : e));
+          return c;
+        })();
+        __wtClient.catch(() => { __wtClient = null; });
+      }
+      return __wtClient;
+    }
+    async function torrentRootDir() {
+      return (await navigator.storage.getDirectory()).getDirectoryHandle('localmind-torrents', { create: true });
+    }
+    async function torrentOpfsFile(t) {
+      let dir = await (await torrentRootDir()).getDirectoryHandle(t.storeName);
+      const parts = t.path.split('/');
+      for (const p of parts.slice(0, -1)) if (p) dir = await dir.getDirectoryHandle(p);
+      return (await dir.getFileHandle(parts[parts.length - 1])).getFile();
+    }
+    const torrentLive = new Map();   // infoHash → { torrent, file }
+
+    // Add the torrent and wait for its metadata. src: a magnet string, a .torrent URL, or .torrent bytes.
+    async function startTorrent(src, parsed) {
+      const client = await torrentClient();
+      const existing = parsed && parsed.infoHash ? await client.get(parsed.infoHash) : null;
+      if (existing) existing.destroy();
+      const torrent = client.add(src, { rootDir: torrentRootDir(), store: __wtStore, announce: TORRENT_WEBRTC_TRACKERS });
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          setCustomStatus('Torrent: still looking for the file list. A browser tab can reach only WebRTC peers (WebTorrent clients) and the magnet’s web seeds (ws=); a magnet whose peers are all ordinary BitTorrent clients will not start here. Waiting…');
+        }, 30000);
+        torrent.once('ready', () => { clearTimeout(timer); resolve(); });
+        torrent.once('error', (e) => { clearTimeout(timer); reject(e instanceof Error ? e : new Error(String(e))); });
+      });
+      const idx = pickTorrentGguf(torrent.files.map((f) => ({ name: f.name, path: f.path, length: f.length })));
+      if (idx < 0) {
+        const names = torrent.files.slice(0, 5).map((f) => f.name).join(', ');
+        torrent.destroy({ destroyStore: true });
+        throw new Error(`this torrent has no .gguf file (${names}${torrent.files.length > 5 ? ', …' : ''})`);
+      }
+      const file = torrent.files[idx];
+      torrent.files.forEach((f, i) => { if (i !== idx) f.deselect(); });
+      file.select();
+      torrentLive.set(torrent.infoHash, { torrent, file });
+      return { torrent, file };
+    }
+
+    function torrentEntry(src, torrent, file) {
+      const bytes = file.length;
+      const warnings = [];
+      if (bytes > 4 * 1024 * 1024 * 1024) warnings.push('~' + formatBytes(bytes) + ' likely exceeds wllama’s ~4 GB in-browser ceiling (wasm32), unless it is a catalog model’s file');
+      else if (bytes > 2 * 1024 * 1024 * 1024) warnings.push('over 2 GB exceeds wllama’s per-file limit — may fail to load');
+      const entry = {
+        id: 'torrent:' + torrent.infoHash,
+        label: file.name.replace(/\.gguf$/i, '').slice(0, 40) + ' · GGUF (torrent)',
+        backend: 'wllama',
+        size: '~' + formatBytes(bytes),
+        type: 'causal',
+        multimodal: false,
+        agentCapable: false,
+        contextSize: 4096,
+        genConfig: { temperature: 0.7, top_k: 40, top_p: 0.9, max_new_tokens: 1024 },
+        custom: true,
+        torrent: { src, infoHash: torrent.infoHash, storeName: torrent.name + ' - ' + torrent.infoHash.slice(0, 8), path: file.path, length: bytes, complete: false },
+      };
+      return { entry, warnings };
+    }
+
+    // Add-box handler for magnet links and .torrent URLs / files: register the model, then load it (which downloads).
+    async function handleAddTorrent(input, parsed) {
+      const known = parsed && parsed.infoHash && MODELS['torrent:' + parsed.infoHash];
+      if (known) { modelSelect.value = known.id; customModelInput.value = ''; loadModel(known.id); return; }
+      setCustomStatus('Torrent: fetching the file list from peers…');
+      const src = parsed && parsed.kind === 'magnet' ? input : parsed && parsed.kind === 'url' ? parsed.url : input;
+      const { torrent, file } = await startTorrent(src, parsed);
+      const known2 = MODELS['torrent:' + torrent.infoHash];   // a .torrent URL/file whose hash we only learn now
+      if (known2) {
+        if (known2.torrent.complete) { torrentLive.delete(torrent.infoHash); torrent.destroy(); setCustomStatus(`Torrent: ${known2.label} is already on this device.`, 'ok'); }
+        modelSelect.value = known2.id; customModelInput.value = ''; loadModel(known2.id); return;
+      }
+      const saveSrc = typeof src === 'string' ? src : torrent.magnetURI;
+      const { entry, warnings } = torrentEntry(saveSrc, torrent, file);
+      addCustomModelToRegistry(entry);
+      saveCustomModelsToStorage();
+      renderCustomModelList();
+      customModelInput.value = '';
+      if (warnings.length) setCustomStatus('Note: ' + warnings.join('; '));
+      modelSelect.value = entry.id;
+      loadModel(entry.id);
+    }
+
+    // Called by loadModel for a torrent model with no File yet: reuse the finished OPFS copy, or download (resuming
+    // from what OPFS already holds), then load the File through the same path as "Load .gguf from disk…".
+    async function resolveTorrentModel(key) {
+      const m = MODELS[key];
+      const t = m.torrent;
+      const show = (msg, pct) => {
+        progressSection.classList.add('visible');
+        progressText.textContent = msg;
+        if (pct != null) progressFill.style.width = pct + '%';
+        setCustomStatus(msg);
+      };
+      try {
+        let file = null;
+        if (t.complete) {
+          try { const f = await torrentOpfsFile(t); if (f.size === t.length) file = f; } catch {}
+          if (!file) { t.complete = false; saveCustomModelsToStorage(); }
+        }
+        if (!file) {
+          show(`Torrent: connecting to peers for ${m.label}…`, 0);
+          let live = torrentLive.get(t.infoHash);
+          if (!live) live = await startTorrent(t.src, parseTorrentInput(t.src));
+          const { torrent, file: tf } = live;
+          await new Promise((resolve, reject) => {
+            const tick = () => {
+              if (activeModelKey !== key) return;   // the user switched models: keep downloading quietly
+              show(torrentStatusLine({ name: tf.name, done: tf.downloaded, total: tf.length, speed: torrent.downloadSpeed, peers: torrent.wires.filter((w) => w.type !== 'webSeed').length, webSeeds: torrent.wires.filter((w) => w.type === 'webSeed').length }), Math.floor(tf.progress * 100));
+            };
+            const iv = setInterval(tick, 1000);
+            tick();
+            const finish = () => { clearInterval(iv); resolve(); };
+            if (tf.done || tf.progress >= 1) finish(); else tf.once('done', finish);
+            torrent.once('error', (e) => { clearInterval(iv); reject(e instanceof Error ? e : new Error(String(e))); });
+          });
+          // The store keeps an open OPFS writable per file; close it so the bytes are committed and readable.
+          let s = torrent.store;
+          while (s && typeof s.cleanup !== 'function' && s.store) s = s.store;
+          if (s && typeof s.cleanup === 'function') await s.cleanup();
+          file = await torrentOpfsFile(t);
+          if (file.size !== t.length) throw new Error(`the downloaded file is ${file.size.toLocaleString()} bytes, expected ${t.length.toLocaleString()}`);
+          t.complete = true;
+          saveCustomModelsToStorage();
+        }
+        if (activeModelKey !== key) return;
+        // A torrent of a catalog SSD model's pinned GGUF goes to that model, like a picked file does.
+        const ssdId = ssdModelForFile(file, MODELS);
+        if (ssdId) {
+          MODELS[ssdId].localFile = file;
+          modelSelect.value = ssdId;
+          setCustomStatus(`${file.name} is ${MODELS[ssdId].label}'s file. Copying it into on-device storage once.`, 'ok');
+          loadModel(ssdId);
+          return;
+        }
+        m.localFile = file;
+        const seeding = torrentLive.has(t.infoHash) ? '; this tab shares it with other browser peers while it stays open' : '';
+        setCustomStatus(`Torrent: ${file.name} is on this device (${formatBytes(file.size)}). Loading it${seeding}.`, 'ok');
+        loadModel(key);
+      } catch (e) {
+        if (activeModelKey !== key) return;
+        progressText.textContent = 'Torrent failed: ' + (e.message || e);
+        setCustomStatus('Torrent failed: ' + (e.message || e), 'err');
+        statusBadge.className = 'status-badge error';
+        statusSpinner.style.display = 'none';
+        statusText.textContent = 'Error';
+      }
+    }
+
+    // Remove a torrent model's files from OPFS and stop sharing it.
+    async function deleteTorrentFiles(t) {
+      const live = torrentLive.get(t.infoHash);
+      if (live) { torrentLive.delete(t.infoHash); await new Promise((r) => live.torrent.destroy({ destroyStore: true }, r)); }
+      try { await (await torrentRootDir()).removeEntry(t.storeName, { recursive: true }); } catch {}
+    }
+
     async function handleLocalGgufPick(file) {
       if (!file) return;
+      if (/\.torrent$/i.test(file.name || '')) {
+        try { await handleAddTorrent(new Uint8Array(await file.arrayBuffer()), null); }
+        catch (e) { setCustomStatus('Torrent failed: ' + (e.message || e), 'err'); }
+        return;
+      }
       if (!/\.gguf$/i.test(file.name || '')) {
         if (!isExtensionless(file.name)) { setCustomStatus('pick a file ending in .gguf, or an extensionless Hugging Face cache blob of a catalog model', 'err'); return; }
         let head = null;
@@ -19366,6 +19613,7 @@ self.addEventListener('message', async (e) => {
 
       if (m.backend === 'chrome-ai') { loadChromeAIModel(key, m); return; }
       if (m.backend === 'endpoint') { loadEndpointModel(key, m); return; }
+      if (m.torrent && !m.localFile) { activeModelKey = key; modelReady = false; resolveTorrentModel(key); return; }
 
       // Any in-flight API load promise is now stale — reject it before the
       // new load starts so the caller is notified and the new caller (if any)
@@ -19483,7 +19731,7 @@ self.addEventListener('message', async (e) => {
     // A chat model picked in the picker asks before it downloads (issue #7); one already on this device loads at once.
     async function askChatModelDownload(key) {
       const m = MODELS[key];
-      if (!m || m.backend === 'endpoint' || m.backend === 'chrome-ai' || m.localFile) return true;
+      if (!m || m.backend === 'endpoint' || m.backend === 'chrome-ai' || m.localFile || (m.torrent && m.torrent.complete)) return true;
       if (modelCacheState(m, await inventoryModelCaches()) === 'device') return true;
       const o = [...modelSelect.options].find((x) => x.value === key);
       return askDownload({ key, repo: repoForModel(m), label: o ? optionName(o) : (m.label || key),
@@ -19527,7 +19775,7 @@ self.addEventListener('message', async (e) => {
     }
     // 'device' | 'partial' | 'download', from an inventoryModelCaches() result.
     function modelCacheState(m, groups) {
-      if (m.backend === 'chrome-ai' || m.backend === 'endpoint' || m.localFile) return 'device';
+      if (m.backend === 'chrome-ai' || m.backend === 'endpoint' || m.localFile || (m.torrent && m.torrent.complete)) return 'device';
       const g = groups && groups.get(repoForModel(m));
       if (!g) return 'download';
       const own = (ENGINE_STORES[m.backend || 'transformers'] || []).reduce((n, s) => n + (g.byStore[s] || 0), 0);
