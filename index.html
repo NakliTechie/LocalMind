@@ -13858,8 +13858,9 @@ self.addEventListener('message', async (e) => {
       return { indices, missing };
     }
     // A browser can reach only WebRTC peers and web seeds, so a magnet with no xs= link and no browser peer never gets
-    // its file list. For a magnet that mirrors a Hugging Face repository, the Lodessa service joins the ordinary swarm,
-    // fetches only the file list (never file data) and returns it as a .torrent; the files still come from the web seed.
+    // its file list. For a magnet that mirrors a Hugging Face repository, the Lodessa service returns pirateface.co's
+    // .torrent for that info hash with a CORS header (pirateface.co serves it without one); the files still come from
+    // the web seed. A magnet pirateface.co does not list gets a 404 and falls back to the magnet itself.
     // → the service URL for this magnet, or null when the magnet already has a way in or mirrors no repository.
     const LODESSA_URL = 'https://lodessa.naklitechie.com';
     function torrentFileListUrl(base, src, parsed) {
@@ -13935,7 +13936,7 @@ self.addEventListener('message', async (e) => {
       if (!url) return null;
       setCustomStatus('Torrent: reading the file list…');
       try {
-        const r = await fetch(url, { signal: AbortSignal.timeout(75000) });
+        const r = await fetch(url, { signal: AbortSignal.timeout(15000) });
         if (!r.ok) return null;
         return new Uint8Array(await r.arrayBuffer());
       } catch { return null; }
