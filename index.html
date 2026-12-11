@@ -13591,8 +13591,9 @@ self.addEventListener('message', async (e) => {
         setCustomStatus('cannot remove — this model is currently loaded. Switch to another first.', 'err');
         return;
       }
-      if (MODELS[id].torrent) deleteTorrentFiles(MODELS[id].torrent);
+      const removedTorrent = MODELS[id].torrent;
       delete MODELS[id];
+      if (removedTorrent) deleteTorrentFiles(removedTorrent);
       const opt = Array.from(modelSelect.options).find(o => o.value === id);
       if (opt) opt.remove();
       saveCustomModelsToStorage();
@@ -13720,7 +13721,19 @@ self.addEventListener('message', async (e) => {
       for (let i = 0; i + 4 <= bits.length; i += 4) hex += parseInt(bits.slice(i, i + 4), 2).toString(16);
       return hex;
     }
-    // → { kind: 'magnet', infoHash, name, trackers, webSeeds } | { kind: 'url', url } | null when the input is not a torrent.
+    // BEP 53 select-only list ("0,2,4-6") → file indices.
+    function parseSelectOnly(v) {
+      const out = [];
+      for (const part of String(v || '').split(',')) {
+        const m = /^\s*(\d+)(?:-(\d+))?\s*$/.exec(part);
+        if (!m) continue;
+        const a = Number(m[1]), b = m[2] != null ? Number(m[2]) : a;
+        for (let i = a; i <= b && out.length < 10000; i++) out.push(i);
+      }
+      return out;
+    }
+    // → { kind: 'magnet', infoHash, name, trackers, webSeeds, exactSources, selectOnly } | { kind: 'url', url } | null
+    // when the input is not a torrent. Hybrid v1/v2 magnets (an extra xt=urn:btmh:…) load by their v1 hash.
     function parseTorrentInput(input) {
       const s = String(input || '').trim();
       if (/^magnet:\?/i.test(s)) {
@@ -13731,21 +13744,48 @@ self.addEventListener('message', async (e) => {
           if (m) { infoHash = m[1].length === 40 ? m[1].toLowerCase() : base32ToHex(m[1]); break; }
         }
         if (!infoHash) throw new Error('this magnet link has no BitTorrent v1 info hash (xt=urn:btih:…)');
-        return { kind: 'magnet', infoHash, name: q.get('dn') || '', trackers: q.getAll('tr'), webSeeds: q.getAll('ws') };
+        return { kind: 'magnet', infoHash, name: q.get('dn') || '', trackers: q.getAll('tr'), webSeeds: q.getAll('ws'),
+          exactSources: q.getAll('xs'), selectOnly: q.getAll('so').flatMap(parseSelectOnly) };
       }
       if (/^https?:\/\/\S+\.torrent(\?\S*)?$/i.test(s)) return { kind: 'url', url: s };
       return null;
     }
-    // The torrent's model file: the only .gguf, else the first shard of a split GGUF, else the largest .gguf that is
-    // not a vision projector (mmproj). files: [{ name, path, length }]. Returns the index, or -1.
-    function pickTorrentGguf(files) {
-      const gg = files.map((f, i) => ({ f, i })).filter(({ f }) => /\.gguf$/i.test(f.name));
+    // The torrent's model file. A repository torrent often holds several quantisations, so: a .gguf the magnet's
+    // so= list names wins; else the first quant in TORRENT_QUANT_ORDER (Q4_K_M first: the usual size/quality
+    // default); else the largest. Vision projectors (mmproj) are never the model unless nothing else is a GGUF,
+    // and a split GGUF counts by its first shard. files: [{ name, path, length }]. Returns the index, or -1.
+    const TORRENT_QUANT_ORDER = ['Q4_K_M', 'Q4_K_S', 'Q5_K_M', 'IQ4_XS', 'Q4_0', 'Q5_K_S', 'Q6_K', 'Q8_0', 'MXFP4', 'BF16', 'F16', 'F32'];
+    function pickTorrentGguf(files, selectOnly = []) {
+      const gg = files.map((f, i) => ({ f, i })).filter(({ f }) => /\.gguf$/i.test(f.name) && !/-(?!00001-)\d{5}-of-\d{5}\.gguf$/i.test(f.name));
       if (!gg.length) return -1;
       const main = gg.filter(({ f }) => !/mmproj/i.test(f.name));
       const pool = main.length ? main : gg;
-      const first = pool.find(({ f }) => /-00001-of-\d{5}\.gguf$/i.test(f.name));
-      if (first) return first.i;
+      const chosen = pool.find(({ i }) => selectOnly.includes(i));
+      if (chosen) return chosen.i;
+      for (const q of TORRENT_QUANT_ORDER) {
+        const re = new RegExp('(^|[-_.])' + q + '([-_.]|$)', 'i');
+        const hits = pool.filter(({ f }) => re.test(f.name.replace(/\.gguf$/i, '')));
+        if (hits.length) return hits.reduce((a, b) => (b.f.length < a.f.length ? b : a)).i;
+      }
       return pool.reduce((a, b) => (b.f.length > a.f.length ? b : a)).i;
+    }
+    // BEP 47 pad files (every hybrid v1/v2 torrent has them) are zeros that no web seed serves. A web-seed request
+    // for one is answered here with zeros, or a model's last piece would never complete. Returns the byte count for a
+    // pad-file URL with a single Range, else null.
+    function padFileRangeLength(url, range) {
+      let path;
+      try { path = decodeURIComponent(new URL(url).pathname); } catch { return null; }
+      if (!/\/\.pad\/\d+$/.test(path) && !/\/_____padding_file_\d+_[^/]*$/.test(path)) return null;
+      const m = /^bytes=(\d+)-(\d+)$/.exec(range || '');
+      return m ? Number(m[2]) - Number(m[1]) + 1 : null;
+    }
+    function torrentStallHint(parsed, pageProtocol) {
+      const hints = ['A browser tab can reach only WebRTC peers (WebTorrent clients, wss:// trackers) and web seeds, and it needs a peer or an xs= link to a .torrent file to learn the file list.'];
+      if (parsed && parsed.kind === 'magnet') {
+        if (!parsed.trackers.some((t) => /^wss:/i.test(t)) && !parsed.exactSources.length) hints.push('This magnet has neither a wss:// tracker nor an xs= link, so it cannot start in a browser.');
+        if (pageProtocol === 'https:' && parsed.webSeeds.some((w) => /^http:/i.test(w))) hints.push('Its web seed is plain http://, which an https page may not use.');
+      }
+      return hints.join(' ');
     }
     function torrentStatusLine({ name, done, total, speed, peers, webSeeds }) {
       const pct = total ? Math.floor((done / total) * 100) : 0;
@@ -13767,6 +13807,7 @@ self.addEventListener('message', async (e) => {
     async function torrentClient() {
       if (!__wtClient) {
         __wtClient = (async () => {
+          installPadFileFetch();   // before the import: WebTorrent's bundle keeps the fetch it finds when it loads
           const [{ default: WebTorrent }, { default: FSAChunkStore }] = await Promise.all([import(WEBTORRENT_URL), import(FSA_CHUNK_STORE_URL)]);
           // WebTorrent 3.0.21 hands its File objects to the OPFS store, and their stream() method shadows the store's
           // own `file.stream` writer slot, so the first piece fails with "….write is not a function". Plain records fix it.
@@ -13781,6 +13822,22 @@ self.addEventListener('message', async (e) => {
       }
       return __wtClient;
     }
+    // Answer web-seed requests for BEP 47 pad files with zeros (see padFileRangeLength). Installed once, with the
+    // torrent client; every other request passes through unchanged.
+    function installPadFileFetch() {
+      if (window.__lmPadFetch) return;
+      const real = window.fetch.bind(window);
+      window.__lmPadFetch = true;
+      window.fetch = (input, init) => {
+        try {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input && input.url;
+          const h = new Headers((init && init.headers) || (input && input.headers) || {});
+          const n = url ? padFileRangeLength(url, h.get('range')) : null;
+          if (n != null) return Promise.resolve(new Response(new Uint8Array(n), { status: 206, headers: { 'Content-Length': String(n) } }));
+        } catch {}
+        return real(input, init);
+      };
+    }
     async function torrentRootDir() {
       return (await navigator.storage.getDirectory()).getDirectoryHandle('localmind-torrents', { create: true });
     }
@@ -13790,41 +13847,61 @@ self.addEventListener('message', async (e) => {
       for (const p of parts.slice(0, -1)) if (p) dir = await dir.getDirectoryHandle(p);
       return (await dir.getFileHandle(parts[parts.length - 1])).getFile();
     }
-    const torrentLive = new Map();   // infoHash → { torrent, file }
+    const torrentLive = new Map();   // infoHash → a WebTorrent torrent this tab has open (downloading or sharing)
 
-    // Add the torrent and wait for its metadata. src: a magnet string, a .torrent URL, or .torrent bytes.
-    async function startTorrent(src, parsed) {
+    // Open the torrent (or reuse the one this tab already has) and wait for its file list. src: a magnet string, a
+    // .torrent URL, or .torrent bytes. On first open every file is deselected; callers select what they need.
+    async function openTorrent(src, parsed) {
       const client = await torrentClient();
-      const existing = parsed && parsed.infoHash ? await client.get(parsed.infoHash) : null;
-      if (existing) existing.destroy();
-      const torrent = client.add(src, { rootDir: torrentRootDir(), store: __wtStore, announce: TORRENT_WEBRTC_TRACKERS });
+      if (parsed && parsed.infoHash && torrentLive.has(parsed.infoHash)) return torrentLive.get(parsed.infoHash);
+      let torrent;
+      try {
+        torrent = client.add(src, { rootDir: torrentRootDir(), store: __wtStore, announce: TORRENT_WEBRTC_TRACKERS });
+      } catch (e) {
+        const dup = /duplicate torrent ([0-9a-f]{40})/i.exec((e && e.message) || '');
+        if (dup && torrentLive.has(dup[1].toLowerCase())) return torrentLive.get(dup[1].toLowerCase());
+        throw e;
+      }
       await new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
-          setCustomStatus('Torrent: still looking for the file list. A browser tab can reach only WebRTC peers (WebTorrent clients) and the magnet’s web seeds (ws=); a magnet whose peers are all ordinary BitTorrent clients will not start here. Waiting…');
+          setCustomStatus('Torrent: still looking for the file list. ' + torrentStallHint(parsed, location.protocol) + ' Waiting…');
         }, 30000);
         torrent.once('ready', () => { clearTimeout(timer); resolve(); });
         torrent.once('error', (e) => { clearTimeout(timer); reject(e instanceof Error ? e : new Error(String(e))); });
       });
-      const idx = pickTorrentGguf(torrent.files.map((f) => ({ name: f.name, path: f.path, length: f.length })));
-      if (idx < 0) {
-        const names = torrent.files.slice(0, 5).map((f) => f.name).join(', ');
-        torrent.destroy({ destroyStore: true });
-        throw new Error(`this torrent has no .gguf file (${names}${torrent.files.length > 5 ? ', …' : ''})`);
-      }
-      const file = torrent.files[idx];
-      torrent.files.forEach((f, i) => { if (i !== idx) f.deselect(); });
-      file.select();
-      torrentLive.set(torrent.infoHash, { torrent, file });
-      return { torrent, file };
+      if (torrentLive.has(torrent.infoHash)) { torrent.destroy(); return torrentLive.get(torrent.infoHash); }
+      torrent.files.forEach((f) => f.deselect());
+      torrentLive.set(torrent.infoHash, torrent);
+      return torrent;
     }
 
-    function torrentEntry(src, torrent, file) {
+    // The torrent's model file (see pickTorrentGguf), or an error that names what the torrent holds instead.
+    function chooseTorrentFile(torrent, selectOnly) {
+      const idx = pickTorrentGguf(torrent.files.map((f) => ({ name: f.name, path: f.path, length: f.length })), selectOnly || []);
+      if (idx < 0) {
+        const real = torrent.files.filter((f) => !/(^|\/)\.pad\//.test(f.path));
+        const names = real.slice().sort((a, b) => b.length - a.length).slice(0, 4).map((f) => f.name).join(', ');
+        throw new Error(`this torrent has no .gguf file (${names}${real.length > 4 ? ', …' : ''}). LocalMind loads GGUF models from torrents; look for the model’s -GGUF repository`);
+      }
+      const file = torrent.files[idx];
+      if (/-00001-of-\d{5}\.gguf$/i.test(file.name)) throw new Error(`${file.name} is the first part of a split GGUF; loading a split GGUF from a torrent is not supported yet`);
+      return idx;
+    }
+    // A torrent this tab opened only to read its file list is closed again when nothing uses it.
+    function releaseTorrentIfUnused(torrent) {
+      const used = Object.values(MODELS).some((m) => m.torrent && m.torrent.infoHash === torrent.infoHash);
+      if (!used) { torrentLive.delete(torrent.infoHash); torrent.destroy({ destroyStore: true }); }
+    }
+    function torrentModelId(infoHash, fileIndex) { return 'torrent:' + infoHash + ':' + fileIndex; }
+
+    function torrentEntry(src, torrent, fileIndex, byDefault) {
+      const file = torrent.files[fileIndex];
       const bytes = file.length;
       const warnings = [];
       if (bytes > 4 * 1024 * 1024 * 1024) warnings.push('~' + formatBytes(bytes) + ' likely exceeds wllama’s ~4 GB in-browser ceiling (wasm32), unless it is a catalog model’s file');
       else if (bytes > 2 * 1024 * 1024 * 1024) warnings.push('over 2 GB exceeds wllama’s per-file limit — may fail to load');
       const entry = {
-        id: 'torrent:' + torrent.infoHash,
+        id: torrentModelId(torrent.infoHash, fileIndex),
         label: file.name.replace(/\.gguf$/i, '').slice(0, 40) + ' · GGUF (torrent)',
         backend: 'wllama',
         size: '~' + formatBytes(bytes),
@@ -13834,25 +13911,31 @@ self.addEventListener('message', async (e) => {
         contextSize: 4096,
         genConfig: { temperature: 0.7, top_k: 40, top_p: 0.9, max_new_tokens: 1024 },
         custom: true,
-        torrent: { src, infoHash: torrent.infoHash, storeName: torrent.name + ' - ' + torrent.infoHash.slice(0, 8), path: file.path, length: bytes, complete: false },
+        torrent: { src, infoHash: torrent.infoHash, fileIndex, byDefault, storeName: torrent.name + ' - ' + torrent.infoHash.slice(0, 8), path: file.path, length: bytes, complete: false },
       };
       return { entry, warnings };
     }
 
     // Add-box handler for magnet links and .torrent URLs / files: register the model, then load it (which downloads).
+    // One torrent can give several models (a repository's quants, picked with so=); each is its own entry.
     async function handleAddTorrent(input, parsed) {
-      const known = parsed && parsed.infoHash && MODELS['torrent:' + parsed.infoHash];
-      if (known) { modelSelect.value = known.id; customModelInput.value = ''; loadModel(known.id); return; }
-      setCustomStatus('Torrent: fetching the file list from peers…');
-      const src = parsed && parsed.kind === 'magnet' ? input : parsed && parsed.kind === 'url' ? parsed.url : input;
-      const { torrent, file } = await startTorrent(src, parsed);
-      const known2 = MODELS['torrent:' + torrent.infoHash];   // a .torrent URL/file whose hash we only learn now
-      if (known2) {
-        if (known2.torrent.complete) { torrentLive.delete(torrent.infoHash); torrent.destroy(); setCustomStatus(`Torrent: ${known2.label} is already on this device.`, 'ok'); }
-        modelSelect.value = known2.id; customModelInput.value = ''; loadModel(known2.id); return;
-      }
+      const so = (parsed && parsed.selectOnly) || [];
+      const knownFor = (hash) => Object.values(MODELS).find((m) => m.torrent && m.torrent.infoHash === hash && (so.length ? so.includes(m.torrent.fileIndex) : m.torrent.byDefault));
+      const open = (m) => {
+        if (m.torrent.complete) setCustomStatus(`Torrent: ${m.label} is already on this device.`, 'ok');
+        modelSelect.value = m.id; customModelInput.value = ''; loadModel(m.id);
+      };
+      const known = parsed && parsed.infoHash && knownFor(parsed.infoHash);
+      if (known) { open(known); return; }
+      setCustomStatus('Torrent: fetching the file list…');
+      const src = parsed && parsed.kind === 'url' ? parsed.url : input;
+      const torrent = await openTorrent(src, parsed);
+      let idx;
+      try { idx = chooseTorrentFile(torrent, so); } catch (e) { releaseTorrentIfUnused(torrent); throw e; }
+      const existing = MODELS[torrentModelId(torrent.infoHash, idx)];   // a .torrent URL/file whose hash we only learn now
+      if (existing) { if (existing.torrent.complete) releaseTorrentIfUnused(torrent); open(existing); return; }
       const saveSrc = typeof src === 'string' ? src : torrent.magnetURI;
-      const { entry, warnings } = torrentEntry(saveSrc, torrent, file);
+      const { entry, warnings } = torrentEntry(saveSrc, torrent, idx, !so.includes(idx));
       addCustomModelToRegistry(entry);
       saveCustomModelsToStorage();
       renderCustomModelList();
@@ -13881,9 +13964,10 @@ self.addEventListener('message', async (e) => {
         }
         if (!file) {
           show(`Torrent: connecting to peers for ${m.label}…`, 0);
-          let live = torrentLive.get(t.infoHash);
-          if (!live) live = await startTorrent(t.src, parseTorrentInput(t.src));
-          const { torrent, file: tf } = live;
+          const torrent = await openTorrent(t.src, parseTorrentInput(t.src));
+          const tf = torrent.files[t.fileIndex];
+          if (!tf || tf.path !== t.path) throw new Error('the torrent’s file list no longer matches this model; remove it and add the link again');
+          tf.select();
           await new Promise((resolve, reject) => {
             const tick = () => {
               if (activeModelKey !== key) return;   // the user switched models: keep downloading quietly
@@ -13928,11 +14012,23 @@ self.addEventListener('message', async (e) => {
       }
     }
 
-    // Remove a torrent model's files from OPFS and stop sharing it.
+    // Remove a torrent model's file from OPFS. The torrent's folder, and the open torrent, go too unless another
+    // model came from the same torrent. Called after the entry left MODELS.
     async function deleteTorrentFiles(t) {
+      const others = Object.values(MODELS).some((m) => m.torrent && m.torrent.infoHash === t.infoHash);
       const live = torrentLive.get(t.infoHash);
-      if (live) { torrentLive.delete(t.infoHash); await new Promise((r) => live.torrent.destroy({ destroyStore: true }, r)); }
-      try { await (await torrentRootDir()).removeEntry(t.storeName, { recursive: true }); } catch {}
+      if (!others) {
+        if (live) { torrentLive.delete(t.infoHash); await new Promise((r) => live.destroy({ destroyStore: true }, r)); }
+        try { await (await torrentRootDir()).removeEntry(t.storeName, { recursive: true }); } catch {}
+        return;
+      }
+      if (live && live.files[t.fileIndex]) live.files[t.fileIndex].deselect();
+      try {
+        let dir = await (await torrentRootDir()).getDirectoryHandle(t.storeName);
+        const parts = t.path.split('/');
+        for (const p of parts.slice(0, -1)) if (p) dir = await dir.getDirectoryHandle(p);
+        await dir.removeEntry(parts[parts.length - 1]);
+      } catch {}
     }
 
     async function handleLocalGgufPick(file) {

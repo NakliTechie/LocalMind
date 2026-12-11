@@ -8,13 +8,19 @@ import { readFile } from 'node:fs/promises';
 const src = await readFile(new URL('../index.html', import.meta.url), 'utf8');
 const block = /\/\/ TORRENT-GGUF[\s\S]*?\/\/ END TORRENT-GGUF/.exec(src);
 assert.ok(block, 'TORRENT-GGUF block missing from index.html');
-const { parseTorrentInput, pickTorrentGguf, torrentStatusLine, base32ToHex, TORRENT_WEBRTC_TRACKERS } =
-  new Function(block[0] + '\nreturn { parseTorrentInput, pickTorrentGguf, torrentStatusLine, base32ToHex, TORRENT_WEBRTC_TRACKERS };')();
+const { parseTorrentInput, pickTorrentGguf, torrentStatusLine, base32ToHex, TORRENT_WEBRTC_TRACKERS, parseSelectOnly, padFileRangeLength, torrentStallHint } =
+  new Function(block[0] + '\nreturn { parseTorrentInput, pickTorrentGguf, torrentStatusLine, base32ToHex, TORRENT_WEBRTC_TRACKERS, parseSelectOnly, padFileRangeLength, torrentStallHint };')();
 
 // 1. Magnet links: hex and base32 info hashes, name, trackers, web seeds.
 const hex = 'c9e15763f722f23e98a29decdfae341b98d53056';
 const m = parseTorrentInput(`magnet:?xt=urn:btih:${hex.toUpperCase()}&dn=LFM2.5-230M-Q5_K_M.gguf&tr=wss%3A%2F%2Ftracker.webtorrent.dev&ws=https%3A%2F%2Fhuggingface.co%2Fx.gguf`);
-assert.deepEqual(m, { kind: 'magnet', infoHash: hex, name: 'LFM2.5-230M-Q5_K_M.gguf', trackers: ['wss://tracker.webtorrent.dev'], webSeeds: ['https://huggingface.co/x.gguf'] });
+assert.deepEqual(m, { kind: 'magnet', infoHash: hex, name: 'LFM2.5-230M-Q5_K_M.gguf', trackers: ['wss://tracker.webtorrent.dev'], webSeeds: ['https://huggingface.co/x.gguf'], exactSources: [], selectOnly: [] });
+// A hybrid v1/v2 magnet in the form pirateface.co publishes: the v1 hash is used; xs= and so= are read.
+const pf = parseTorrentInput('magnet:?xt=urn:btih:74271c7f4cea3a5149eafd4bc13b248cbaf988ef&xt=urn:btmh:122044b2feeee692d68df0d2d2ce451a432191bd50dffdc5103a9652de527fb245f6&tr=udp%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&ws=https%3A%2F%2Fpirateface.co%2Fapi%2Fws%2FLiquidAI%2FLFM2.5-350M%2Fabc%2F&xs=https%3A%2F%2Fpirateface.co%2Ft%2Fx.torrent&so=0,2,4-6');
+assert.equal(pf.infoHash, '74271c7f4cea3a5149eafd4bc13b248cbaf988ef');
+assert.deepEqual(pf.exactSources, ['https://pirateface.co/t/x.torrent']);
+assert.deepEqual(pf.selectOnly, [0, 2, 4, 5, 6]);
+assert.deepEqual(parseSelectOnly('3, x, 7-8'), [3, 7, 8]);
 // base32 form of the same hash (RFC 4648 alphabet).
 const b32 = 'ZHQVOY7XELZD5GFCTXWN7LRUDOMNKMCW';
 assert.equal(base32ToHex(b32), hex);
@@ -33,11 +39,35 @@ assert.equal(parseTorrentInput(''), null);
 const f = (name, length) => ({ name, path: 'dir/' + name, length });
 assert.equal(pickTorrentGguf([f('README.md', 10), f('model.gguf', 100)]), 1, 'the only gguf');
 assert.equal(pickTorrentGguf([f('mmproj-F16.gguf', 900), f('model-Q4.gguf', 500)]), 1, 'a vision projector is never the model');
-assert.equal(pickTorrentGguf([f('m-Q4.gguf', 500), f('m-Q8.gguf', 900)]), 1, 'largest of several quants');
+assert.equal(pickTorrentGguf([f('m-Q4.gguf', 500), f('m-Q8.gguf', 900)]), 1, 'unknown quant names: the largest');
+// A GGUF repository torrent: Q4_K_M by default, so=-named file wins, split parts count by their first shard.
+const repo = [f('README.md', 9), f('LFM2.5-350M-F16.gguf', 700), f('LFM2.5-350M-Q8_0.gguf', 380), f('LFM2.5-350M-Q4_K_M.gguf', 230), f('LFM2.5-350M-Q5_K_M.gguf', 260)];
+assert.equal(pickTorrentGguf(repo), 3, 'Q4_K_M first');
+assert.equal(pickTorrentGguf(repo, [2]), 2, 'so= names Q8_0');
+assert.equal(pickTorrentGguf(repo, [0]), 3, 'so= naming a non-GGUF file is ignored');
+assert.equal(pickTorrentGguf([f('m-F16.gguf', 700), f('m-Q8_0.gguf', 380)]), 1, 'Q8_0 before F16');
+assert.equal(pickTorrentGguf([f('q4_k_m.gguf', 5), f('m-Q4_K_M-imat.gguf', 6)]), 0, 'case-insensitive, smallest of equal quants');
+assert.equal(pickTorrentGguf([f('big-00002-of-00002.gguf', 9), f('big-00001-of-00002.gguf', 9), f('small-Q4_K_M.gguf', 9)]), 2, 'a whole Q4_K_M file beats a split');
+assert.equal(pickTorrentGguf([f('big-00002-of-00002.gguf', 9)]), -1, 'a later shard alone is not a model');
 assert.equal(pickTorrentGguf([f('m-00002-of-00003.gguf', 9), f('m-00001-of-00003.gguf', 9), f('m-00003-of-00003.gguf', 9)]), 1, 'first shard of a split');
 assert.equal(pickTorrentGguf([f('mmproj.gguf', 9)]), 0, 'only a projector: still a gguf');
 assert.equal(pickTorrentGguf([f('weights.safetensors', 9), f('config.json', 1)]), -1, 'no gguf');
 assert.equal(pickTorrentGguf([]), -1);
+
+// 3b. BEP 47 pad files: zeros of the requested length; every other URL passes through.
+assert.equal(padFileRangeLength('https://seed.example/ws/LFM2.5-350M/.pad/262144', 'bytes=0-262143'), 262144);
+assert.equal(padFileRangeLength('http://127.0.0.1:8793/ws/x/.pad/100', 'bytes=10-19'), 10);
+assert.equal(padFileRangeLength('https://seed.example/ws/x/_____padding_file_3_if%20you%20see%20this', 'bytes=0-9'), 10);
+assert.equal(padFileRangeLength('https://seed.example/ws/x/model.gguf', 'bytes=0-9'), null);
+assert.equal(padFileRangeLength('https://seed.example/ws/x/.pad/100', null), null, 'no range: not a web-seed piece request');
+assert.equal(padFileRangeLength('not a url', 'bytes=0-9'), null);
+
+// 3c. Stall hints name what a magnet lacks.
+const bare = parseTorrentInput('magnet:?xt=urn:btih:74271c7f4cea3a5149eafd4bc13b248cbaf988ef&tr=udp%3A%2F%2Ft%3A1&ws=http%3A%2F%2F1.2.3.4%2F');
+assert.match(torrentStallHint(bare, 'https:'), /neither a wss:\/\/ tracker nor an xs= link/);
+assert.match(torrentStallHint(bare, 'https:'), /plain http:\/\//);
+assert.doesNotMatch(torrentStallHint(bare, 'http:'), /plain http/);
+assert.doesNotMatch(torrentStallHint(pf, 'https:'), /neither/, 'xs= lets it start');
 
 // 4. Progress line.
 assert.equal(
