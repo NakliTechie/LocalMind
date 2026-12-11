@@ -8,8 +8,9 @@ import { readFile } from 'node:fs/promises';
 const src = await readFile(new URL('../index.html', import.meta.url), 'utf8');
 const block = /\/\/ TORRENT-GGUF[\s\S]*?\/\/ END TORRENT-GGUF/.exec(src);
 assert.ok(block, 'TORRENT-GGUF block missing from index.html');
-const { parseTorrentInput, pickTorrentGguf, torrentStatusLine, base32ToHex, TORRENT_WEBRTC_TRACKERS, parseSelectOnly, padFileRangeLength, torrentStallHint, torrentWebSeedRewrite } =
-  new Function(block[0] + '\nreturn { parseTorrentInput, pickTorrentGguf, torrentStatusLine, base32ToHex, TORRENT_WEBRTC_TRACKERS, parseSelectOnly, padFileRangeLength, torrentStallHint, torrentWebSeedRewrite };')();
+const { parseTorrentInput, pickTorrentGguf, torrentStatusLine, base32ToHex, TORRENT_WEBRTC_TRACKERS, parseSelectOnly, padFileRangeLength, torrentStallHint, torrentWebSeedRewrite,
+  torrentHfRepo, torrentSyntheticRepo, torrentRelPath, isOnnxRepoTorrent, pickOnnxDtype, torrentOnnxPlan } =
+  new Function(block[0] + '\nreturn { parseTorrentInput, pickTorrentGguf, torrentStatusLine, base32ToHex, TORRENT_WEBRTC_TRACKERS, parseSelectOnly, padFileRangeLength, torrentStallHint, torrentWebSeedRewrite, torrentHfRepo, torrentSyntheticRepo, torrentRelPath, isOnnxRepoTorrent, pickOnnxDtype, torrentOnnxPlan };')();
 
 // 1. Magnet links: hex and base32 info hashes, name, trackers, web seeds.
 const hex = 'c9e15763f722f23e98a29decdfae341b98d53056';
@@ -88,5 +89,30 @@ assert.equal(
   torrentStatusLine({ name: 'm.gguf', done: 0, total: 3 * 1073741824, speed: 0, peers: 0, webSeeds: 0 }),
   'Torrent: m.gguf · 0% (0.0 of 3072 MB) · 0.0 MB/s from 0 peers');
 assert.ok(TORRENT_WEBRTC_TRACKERS.every((t) => t.startsWith('wss://')), 'browser trackers are WebSocket trackers');
+
+
+// 7. ONNX repository torrents.
+assert.equal(torrentHfRepo(['https://pirateface.co/api/ws/LiquidAI/LFM3-1.7B-ONNX/0123456789abcdef0123456789abcdef01234567/']), 'LiquidAI/LFM3-1.7B-ONNX');
+assert.equal(torrentHfRepo(['http://other/x', 'https://huggingface.co/onnx-community/gemma-4-E2B-it-ONNX/resolve/main/']), 'onnx-community/gemma-4-E2B-it-ONNX');
+assert.equal(torrentHfRepo(['https://example.org/seed/']), null);
+assert.equal(torrentHfRepo(undefined), null);
+assert.equal(torrentSyntheticRepo('d7192b394e63b95757e75d6d59a8f931aa079515', 'My Model (v2)'), 'torrent-d7192b39/My-Model-v2-');
+assert.equal(torrentRelPath('LFM3-1.7B-ONNX/onnx/model_q4f16.onnx', 'LFM3-1.7B-ONNX'), 'onnx/model_q4f16.onnx');
+assert.equal(torrentRelPath('model.onnx', 'model.onnx'), 'model.onnx', 'a single-file torrent keeps its name');
+assert.ok(isOnnxRepoTorrent(['config.json', 'onnx/model_q4f16.onnx']));
+assert.ok(!isOnnxRepoTorrent(['onnx/model_q4f16.onnx']), 'no config.json: not loadable by transformers.js');
+assert.ok(!isOnnxRepoTorrent(['config.json', 'model.safetensors']));
+assert.equal(pickOnnxDtype({ fp16: { files: [1] }, q4f16: { files: [1] } }), 'q4f16');
+assert.equal(pickOnnxDtype({ fp32: { files: [1] } }), 'fp32');
+assert.equal(pickOnnxDtype({ q4: { files: [] } }), null);
+const MB = 1048576;
+const repoFiles = [
+  { rel: 'config.json', length: 2000 }, { rel: '.pad/1-1000', length: 1000 }, { rel: 'tokenizer.json', length: 9 * MB },
+  { rel: 'chat_template.jinja', length: 4000 }, { rel: 'onnx/model_q4f16.onnx', length: 300000 }, { rel: 'onnx/model_q4f16.onnx_data', length: 1200 * MB },
+  { rel: 'onnx/model_fp16.onnx', length: 300000 }, { rel: 'onnx/model_fp16.onnx_data', length: 2000 * MB }, { rel: 'model.safetensors', length: 3000 * MB },
+];
+const plan = torrentOnnxPlan(repoFiles, ['config.json', 'onnx/model_q4f16.onnx', 'onnx/model_q4f16.onnx_data', 'generation_config.json']);
+assert.deepEqual(plan, { indices: [0, 2, 3, 4, 5], missing: [] }, 'the q4f16 files plus small files; no pad, fp16 or safetensors; an absent optional config is not missing');
+assert.deepEqual(torrentOnnxPlan(repoFiles, ['config.json', 'onnx/model_q4.onnx']).missing, ['onnx/model_q4.onnx']);
 
 console.log('torrent-gguf: all checks passed');

@@ -2779,7 +2779,7 @@
           <div style="font-size:0.75rem;color:var(--gray-500);margin-top:2px">Hy-Memory 30B-A3B is Tencent&rsquo;s model trained only to write memories; on Tencent&rsquo;s memory tests it scores above Claude Opus 5. It runs in the background next to your chat model, streaming its experts from this browser&rsquo;s storage. The first write downloads it once (~32 GB of disk); it unloads from the GPU after 5 idle minutes. A tech demo: in LocalMind&rsquo;s 10-conversation test it matched Ternary Bonsai 2 27B writing its own memories on facts (15 of 15) and recall (8 of 8), handled one more change, stored more off-topic items, and took about 4 minutes per write.</div>
         </div>
         <div class="settings-divider" data-tab="models">
-          <label>Custom models <span style="font-weight:400;color:var(--gray-500)">(HF ONNX repo, a GGUF URL, a GGUF torrent, or a local .gguf file)</span></label>
+          <label>Custom models <span style="font-weight:400;color:var(--gray-500)">(HF ONNX repo, a GGUF URL, a GGUF or ONNX torrent, or a local .gguf file)</span></label>
           <div style="display:flex;gap:6px;margin-top:4px">
             <input type="text" id="customModelInput" class="settings-input" placeholder="owner/repo (ONNX), https://…/model.gguf, or a magnet: link" style="flex:1">
             <button class="btn-icon" id="customModelAddBtn">Add</button>
@@ -2795,9 +2795,10 @@
             Must be a Hugging Face repo with ONNX files under <code>onnx/</code>. Multimodal
             custom models are not yet supported. Added models appear in the model selector.
             A magnet link or <code>.torrent</code> URL (or a .torrent file picked with the button above) loads the
-            torrent&rsquo;s GGUF. The tab can reach only WebRTC peers (WebTorrent clients) and the magnet&rsquo;s web
-            seeds (<code>ws=</code>), not ordinary BitTorrent clients. The file stays in this browser&rsquo;s storage,
-            and the tab shares it with other browser peers while it is open.
+            torrent&rsquo;s GGUF, or the files an ONNX repository&rsquo;s model needs (a catalog model&rsquo;s repository
+            loads as that model). The tab can reach only WebRTC peers (WebTorrent clients) and the magnet&rsquo;s web
+            seeds (<code>ws=</code>), not ordinary BitTorrent clients. A GGUF stays in this browser&rsquo;s storage, and the
+            tab shares it with other browser peers while it is open; ONNX files move into the ONNX engine&rsquo;s cache.
           </div>
         </div>
         <div class="settings-divider" data-tab="models">
@@ -13288,11 +13289,7 @@ self.addEventListener('message', async (e) => {
 
       // 3. Pick a quantization. Order = preference for in-browser inference:
       //    smallest-and-fastest first, largest last.
-      const PREFERENCE = ['q4f16', 'q4', 'int8', 'q8', 'uint8', 'bnb4', 'q4f8', 'fp16', 'quantized', 'fp32'];
-      let chosenDtype = null;
-      for (const dt of PREFERENCE) {
-        if (classified.quants[dt] && classified.quants[dt].files.length > 0) { chosenDtype = dt; break; }
-      }
+      const chosenDtype = pickOnnxDtype(classified.quants);
       if (!chosenDtype) {
         // ONNX files exist but none match a known dtype convention. Let the
         // user know exactly what we found so they can investigate.
@@ -13803,6 +13800,51 @@ self.addEventListener('message', async (e) => {
       const src = `${peers} peer${peers === 1 ? '' : 's'}${webSeeds ? ` + ${webSeeds} web seed${webSeeds === 1 ? '' : 's'}` : ''}`;
       return `Torrent: ${name} · ${pct}% (${mb(done)} of ${mb(total)} MB) · ${mb(speed)} MB/s from ${src}${etaTxt}`;
     }
+
+    // ONNX torrents. A torrent of a Hugging Face ONNX repository (config.json plus .onnx files) loads through
+    // transformers.js: the files it needs go into its Cache Storage under the Hugging Face URLs it requests, so the
+    // normal ONNX load finds every file cached and downloads nothing.
+    // The repository a torrent mirrors, from its web seeds (pirateface.co or a Hugging Face resolve URL), or null.
+    function torrentHfRepo(webSeeds) {
+      for (const w of webSeeds || []) {
+        const m = /^https:\/\/pirateface\.co\/api\/ws\/([^/]+)\/([^/]+)\//.exec(w) || /^https:\/\/huggingface\.co\/([^/]+)\/([^/]+)\/resolve\//.exec(w);
+        if (m) return m[1] + '/' + m[2];
+      }
+      return null;
+    }
+    // A repository id for a torrent with no Hugging Face source. Only the cache keys use it; nothing is fetched there.
+    function torrentSyntheticRepo(infoHash, name) {
+      return 'torrent-' + String(infoHash).slice(0, 8) + '/' + (String(name || 'model').replace(/[^\w.-]+/g, '-').slice(0, 80) || 'model');
+    }
+    // A file's path inside the repository: a multi-file torrent puts every file under a folder named after it.
+    function torrentRelPath(path, torrentName) {
+      const p = String(path);
+      return torrentName && p.startsWith(torrentName + '/') ? p.slice(torrentName.length + 1) : p;
+    }
+    function isOnnxRepoTorrent(relPaths) {
+      return relPaths.includes('config.json') && relPaths.some((p) => /\.onnx$/i.test(p));
+    }
+    // Quantization order for in-browser inference, smallest and fastest first (shared with the Hugging Face probe).
+    const ONNX_DTYPE_PREFERENCE = ['q4f16', 'q4', 'int8', 'q8', 'uint8', 'bnb4', 'q4f8', 'fp16', 'quantized', 'fp32'];
+    function pickOnnxDtype(quants) {
+      return ONNX_DTYPE_PREFERENCE.find((dt) => quants && quants[dt] && quants[dt].files.length > 0) || null;
+    }
+    const ONNX_WEIGHT_RE = /\.onnx(_data(_\d+)?)?$/i;
+    // Which torrent files an ONNX model needs: the model files transformers.js names (modelFiles, repository paths)
+    // and every non-ONNX file of 50 MB or less (tokenizer, chat template, processor configs). Pad files are skipped.
+    // files: [{ rel, length }] in torrent order. → { indices, missing }: missing lists named weight files the torrent lacks.
+    function torrentOnnxPlan(files, modelFiles) {
+      const want = new Set(modelFiles);
+      const indices = [];
+      const have = new Set();
+      files.forEach((f, i) => {
+        if (/(^|\/)\.pad\/|_____padding_file_/.test(f.rel)) return;
+        const small = !ONNX_WEIGHT_RE.test(f.rel) && f.length <= 50 * 1024 * 1024;
+        if (want.has(f.rel) || small) { indices.push(i); have.add(f.rel); }
+      });
+      const missing = modelFiles.filter((p) => ONNX_WEIGHT_RE.test(p) && !have.has(p));
+      return { indices, missing };
+    }
     // END TORRENT-GGUF
 
     // Torrent driver (page only: WebRTC does not exist in workers). WebTorrent 3 loads on first use, and in this
@@ -13892,7 +13934,7 @@ self.addEventListener('message', async (e) => {
       if (idx < 0) {
         const real = torrent.files.filter((f) => !/(^|\/)\.pad\//.test(f.path));
         const names = real.slice().sort((a, b) => b.length - a.length).slice(0, 4).map((f) => f.name).join(', ');
-        throw new Error(`this torrent has no .gguf file (${names}${real.length > 4 ? ', …' : ''}). LocalMind loads GGUF models from torrents; look for the model’s -GGUF repository`);
+        throw new Error(`this torrent has no .gguf file (${names}${real.length > 4 ? ', …' : ''}). LocalMind loads a GGUF file, or a Hugging Face ONNX repository (config.json plus .onnx files), from a torrent`);
       }
       const file = torrent.files[idx];
       if (/-00001-of-\d{5}\.gguf$/i.test(file.name)) throw new Error(`${file.name} is the first part of a split GGUF; loading a split GGUF from a torrent is not supported yet`);
@@ -13931,7 +13973,7 @@ self.addEventListener('message', async (e) => {
     // One torrent can give several models (a repository's quants, picked with so=); each is its own entry.
     async function handleAddTorrent(input, parsed) {
       const so = (parsed && parsed.selectOnly) || [];
-      const knownFor = (hash) => Object.values(MODELS).find((m) => m.torrent && m.torrent.infoHash === hash && (so.length ? so.includes(m.torrent.fileIndex) : m.torrent.byDefault));
+      const knownFor = (hash) => Object.values(MODELS).find((m) => m.torrent && m.torrent.infoHash === hash && (m.torrent.kind === 'onnx' || (so.length ? so.includes(m.torrent.fileIndex) : m.torrent.byDefault)));
       const open = (m) => {
         if (m.torrent.complete) setCustomStatus(`Torrent: ${m.label} is already on this device.`, 'ok');
         modelSelect.value = m.id; customModelInput.value = ''; loadModel(m.id);
@@ -13941,6 +13983,12 @@ self.addEventListener('message', async (e) => {
       setCustomStatus('Torrent: fetching the file list…');
       const src = parsed && parsed.kind === 'url' ? parsed.url : input;
       const torrent = await openTorrent(src, parsed);
+      const saveSrc0 = typeof src === 'string' ? src : torrent.magnetURI;
+      if (pickTorrentGguf(torrent.files.map((f) => ({ name: f.name, path: f.path, length: f.length })), so) < 0 && onnxTorrentInfo(torrent).isOnnx) {
+        try { await handleAddOnnxTorrent(saveSrc0, torrent, parsed); }
+        catch (e) { if (torrentLive.has(torrent.infoHash)) releaseTorrentIfUnused(torrent); throw e; }
+        return;
+      }
       let idx;
       try { idx = chooseTorrentFile(torrent, so); } catch (e) { releaseTorrentIfUnused(torrent); throw e; }
       const existing = MODELS[torrentModelId(torrent.infoHash, idx)];   // a .torrent URL/file whose hash we only learn now
@@ -13978,22 +14026,7 @@ self.addEventListener('message', async (e) => {
           const torrent = await openTorrent(t.src, parseTorrentInput(t.src));
           const tf = torrent.files[t.fileIndex];
           if (!tf || tf.path !== t.path) throw new Error('the torrent’s file list no longer matches this model; remove it and add the link again');
-          tf.select();
-          await new Promise((resolve, reject) => {
-            const tick = () => {
-              if (activeModelKey !== key) return;   // the user switched models: keep downloading quietly
-              show(torrentStatusLine({ name: tf.name, done: tf.downloaded, total: tf.length, speed: torrent.downloadSpeed, peers: torrent.wires.filter((w) => w.type !== 'webSeed').length, webSeeds: torrent.wires.filter((w) => w.type === 'webSeed').length }), Math.floor(tf.progress * 100));
-            };
-            const iv = setInterval(tick, 1000);
-            tick();
-            const finish = () => { clearInterval(iv); resolve(); };
-            if (tf.done || tf.progress >= 1) finish(); else tf.once('done', finish);
-            torrent.once('error', (e) => { clearInterval(iv); reject(e instanceof Error ? e : new Error(String(e))); });
-          });
-          // The store keeps an open OPFS writable per file; close it so the bytes are committed and readable.
-          let s = torrent.store;
-          while (s && typeof s.cleanup !== 'function' && s.store) s = s.store;
-          if (s && typeof s.cleanup === 'function') await s.cleanup();
+          await downloadTorrentFiles(torrent, [t.fileIndex], tf.name, show, () => activeModelKey === key);
           file = await torrentOpfsFile(t);
           if (file.size !== t.length) throw new Error(`the downloaded file is ${file.size.toLocaleString()} bytes, expected ${t.length.toLocaleString()}`);
           t.complete = true;
@@ -14012,6 +14045,146 @@ self.addEventListener('message', async (e) => {
         m.localFile = file;
         const seeding = torrentLive.has(t.infoHash) ? '; this tab shares it with other browser peers while it stays open' : '';
         setCustomStatus(`Torrent: ${file.name} is on this device (${formatBytes(file.size)}). Loading it${seeding}.`, 'ok');
+        loadModel(key);
+      } catch (e) {
+        if (activeModelKey !== key) return;
+        progressText.textContent = 'Torrent failed: ' + (e.message || e);
+        setCustomStatus('Torrent failed: ' + (e.message || e), 'err');
+        statusBadge.className = 'status-badge error';
+        statusSpinner.style.display = 'none';
+        statusText.textContent = 'Error';
+      }
+    }
+
+    // Select files (indices) of an open torrent, report progress through show(msg, pct) while isActive() holds, and
+    // resolve when all are complete. The store keeps an open OPFS writable per file; it is closed at the end so the
+    // bytes are committed and readable (a later write opens a new one).
+    async function downloadTorrentFiles(torrent, indices, name, show, isActive) {
+      const fs = indices.map((i) => torrent.files[i]);
+      fs.forEach((f) => f.select());
+      const total = fs.reduce((a, f) => a + f.length, 0);
+      await new Promise((resolve, reject) => {
+        const tick = () => {
+          if (isActive && !isActive()) return;   // the user switched models: keep downloading quietly
+          const done = fs.reduce((a, f) => a + Math.min(f.downloaded, f.length), 0);
+          show(torrentStatusLine({ name, done, total, speed: torrent.downloadSpeed, peers: torrent.wires.filter((w) => w.type !== 'webSeed').length, webSeeds: torrent.wires.filter((w) => w.type === 'webSeed').length }), total ? Math.floor((done / total) * 100) : 100);
+        };
+        const check = () => { if (fs.every((f) => f.done || f.progress >= 1)) { clearInterval(iv); resolve(); } };
+        const iv = setInterval(() => { tick(); check(); }, 1000);
+        tick(); check();
+        torrent.once('error', (e) => { clearInterval(iv); reject(e instanceof Error ? e : new Error(String(e))); });
+      });
+      let s = torrent.store;
+      while (s && typeof s.cleanup !== 'function' && s.store) s = s.store;
+      if (s && typeof s.cleanup === 'function') await s.cleanup();
+    }
+
+    let __tfRegistry = null;
+    function transformersRegistry() {
+      if (!__tfRegistry) {
+        __tfRegistry = import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/+esm').then((m) => m.ModelRegistry);
+        __tfRegistry.catch(() => { __tfRegistry = null; });
+      }
+      return __tfRegistry;
+    }
+    function onnxTorrentInfo(torrent) {
+      const files = torrent.files.map((f) => ({ rel: torrentRelPath(f.path, torrent.name), length: f.length }));
+      return { files, isOnnx: isOnnxRepoTorrent(files.map((f) => f.rel)) };
+    }
+    // Put the files an ONNX model needs into transformers.js's Cache Storage under
+    // https://huggingface.co/<repo>/resolve/main/<path>, downloading from the torrent what the cache lacks.
+    // config.json comes first, because transformers.js reads it to name the model files for this dtype. The torrent's
+    // OPFS copy is deleted afterwards so the model is not stored twice. → total bytes of the model's files.
+    async function fillOnnxCacheFromTorrent(torrent, repo, dtype, show, isActive, onConfig) {
+      const { files } = onnxTorrentInfo(torrent);
+      const storeName = torrent.name + ' - ' + torrent.infoHash.slice(0, 8);
+      const cache = await caches.open('transformers-cache');
+      const urlOf = (i) => `https://huggingface.co/${repo}/resolve/main/${files[i].rel}`;
+      const cached = async (i) => { const r = await cache.match(urlOf(i)); return !!r && Number(r.headers.get('content-length')) === files[i].length; };
+      const putFile = async (i) => {
+        const file = await torrentOpfsFile({ storeName, path: torrent.files[i].path });
+        if (file.size !== files[i].length) throw new Error(`${files[i].rel} is ${file.size.toLocaleString()} bytes after download, expected ${files[i].length.toLocaleString()}`);
+        await cache.put(urlOf(i), new Response(file, { headers: { 'content-length': String(file.size), 'content-type': 'application/octet-stream' } }));
+      };
+      const ci = files.findIndex((f) => f.rel === 'config.json');
+      if (!(await cached(ci))) { await downloadTorrentFiles(torrent, [ci], 'config.json', show, isActive); await putFile(ci); }
+      if (onConfig) onConfig(await (await cache.match(urlOf(ci))).json());
+      const modelFiles = await (await transformersRegistry()).get_model_files(repo, { dtype, device: 'webgpu' });
+      const plan = torrentOnnxPlan(files, modelFiles);
+      if (plan.missing.length) throw new Error(`this torrent lacks ${plan.missing.join(', ')}, which the ${typeof dtype === 'string' ? dtype : 'chosen'} build needs`);
+      const todo = [];
+      for (const i of plan.indices) if (!(await cached(i))) todo.push(i);
+      if (todo.length) {
+        await downloadTorrentFiles(torrent, todo, repo.split('/').pop(), show, isActive);
+        show('Torrent: storing the model files for the ONNX engine…', 100);
+        for (const i of todo) await putFile(i);
+      }
+      torrentLive.delete(torrent.infoHash);
+      await new Promise((r) => torrent.destroy({ destroyStore: true }, r));
+      try { await (await torrentRootDir()).removeEntry(storeName, { recursive: true }); } catch {}
+      return plan.indices.reduce((a, i) => a + files[i].length, 0);
+    }
+
+    // Add an ONNX repository torrent. A catalog model with the same repository fills its cache and loads as itself;
+    // any other repository becomes a custom ONNX model whose files come from the torrent.
+    async function handleAddOnnxTorrent(saveSrc, torrent, parsed) {
+      const repo = torrentHfRepo((parsed && parsed.webSeeds) || torrent.urlList || []) || torrentSyntheticRepo(torrent.infoHash, torrent.name);
+      const catalogKey = Object.keys(MODELS).find((k) => !MODELS[k].custom && MODELS[k].id === repo && !MODELS[k].backend);
+      if (catalogKey) {
+        const m = MODELS[catalogKey];
+        const show = (msg, pct) => { progressSection.classList.add('visible'); progressText.textContent = msg; if (pct != null) progressFill.style.width = pct + '%'; setCustomStatus(msg); };
+        await fillOnnxCacheFromTorrent(torrent, repo, m.dtype || 'q4f16', show, null);
+        progressSection.classList.remove('visible');
+        setCustomStatus(`Torrent: ${m.label}'s files are on this device. Loading it.`, 'ok');
+        customModelInput.value = '';
+        modelSelect.value = catalogKey;
+        loadModel(catalogKey);
+        return;
+      }
+      if (MODELS[repo]) { releaseTorrentIfUnused(torrent); modelSelect.value = repo; customModelInput.value = ''; loadModel(repo); return; }
+      const { files } = onnxTorrentInfo(torrent);
+      const dtype = pickOnnxDtype(classifyOnnxFiles(files.map((f) => ({ rfilename: f.rel, size: f.length }))).quants);
+      if (!dtype) { releaseTorrentIfUnused(torrent); throw new Error('this torrent has ONNX files, but none in a quantization LocalMind knows (q4f16, q4, int8, fp16, fp32…)'); }
+      const entry = {
+        id: repo,
+        label: repo.split('/').pop() + ' · ONNX (torrent)',
+        dtype,
+        size: '~' + formatBytes(files.filter((f) => ONNX_WEIGHT_RE.test(f.rel) && new RegExp(`_${dtype}\\.onnx`).test(f.rel)).reduce((a, f) => a + f.length, 0)),
+        type: 'causal',
+        multimodal: false,
+        agentCapable: false,
+        contextSize: 4096,
+        genConfig: { temperature: 0.7, top_k: 50, top_p: 0.95, max_new_tokens: 1024 },
+        custom: true,
+        torrent: { src: saveSrc, infoHash: torrent.infoHash, kind: 'onnx', storeName: torrent.name + ' - ' + torrent.infoHash.slice(0, 8), complete: false },
+      };
+      addCustomModelToRegistry(entry);
+      saveCustomModelsToStorage();
+      renderCustomModelList();
+      customModelInput.value = '';
+      modelSelect.value = entry.id;
+      loadModel(entry.id);
+    }
+
+    // Called by loadModel for an ONNX torrent model whose files are not yet in the cache.
+    async function resolveOnnxTorrentModel(key) {
+      const m = MODELS[key];
+      const t = m.torrent;
+      const show = (msg, pct) => { progressSection.classList.add('visible'); progressText.textContent = msg; if (pct != null) progressFill.style.width = pct + '%'; setCustomStatus(msg); };
+      try {
+        show(`Torrent: connecting to peers for ${m.label}…`, 0);
+        const torrent = await openTorrent(t.src, parseTorrentInput(t.src));
+        if (!onnxTorrentInfo(torrent).isOnnx) throw new Error('the torrent’s file list no longer matches this model; remove it and add the link again');
+        // config.json arrives first: a multimodal repository stops here, and its context limit replaces the 4,096 default.
+        const bytes = await fillOnnxCacheFromTorrent(torrent, m.id, m.dtype, show, () => activeModelKey === key, (cfg) => {
+          if (cfg.vision_config || cfg.audio_config) throw new Error(`multimodal models (model_type ${cfg.model_type}) load from a torrent only when they are in the catalog`);
+          m.contextSize = Math.min(cfg.max_position_embeddings || cfg.max_seq_len || 4096, 32768);
+        });
+        m.size = '~' + formatBytes(bytes);
+        t.complete = true;
+        saveCustomModelsToStorage();
+        if (activeModelKey !== key) return;
+        setCustomStatus(`Torrent: ${m.label} is on this device (${formatBytes(bytes)}). Loading it.`, 'ok');
         loadModel(key);
       } catch (e) {
         if (activeModelKey !== key) return;
@@ -19720,7 +19893,8 @@ self.addEventListener('message', async (e) => {
 
       if (m.backend === 'chrome-ai') { loadChromeAIModel(key, m); return; }
       if (m.backend === 'endpoint') { loadEndpointModel(key, m); return; }
-      if (m.torrent && !m.localFile) { activeModelKey = key; modelReady = false; resolveTorrentModel(key); return; }
+      if (m.torrent && m.torrent.kind === 'onnx' && !m.torrent.complete) { activeModelKey = key; modelReady = false; resolveOnnxTorrentModel(key); return; }
+      if (m.torrent && m.torrent.kind !== 'onnx' && !m.localFile) { activeModelKey = key; modelReady = false; resolveTorrentModel(key); return; }
 
       // Any in-flight API load promise is now stale — reject it before the
       // new load starts so the caller is notified and the new caller (if any)
