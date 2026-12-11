@@ -9,8 +9,8 @@ const src = await readFile(new URL('../index.html', import.meta.url), 'utf8');
 const block = /\/\/ TORRENT-GGUF[\s\S]*?\/\/ END TORRENT-GGUF/.exec(src);
 assert.ok(block, 'TORRENT-GGUF block missing from index.html');
 const { parseTorrentInput, pickTorrentGguf, torrentStatusLine, base32ToHex, TORRENT_WEBRTC_TRACKERS, parseSelectOnly, padFileRangeLength, torrentStallHint, torrentWebSeedRewrite,
-  torrentHfRepo, torrentSyntheticRepo, torrentRelPath, isOnnxRepoTorrent, pickOnnxDtype, torrentOnnxPlan } =
-  new Function(block[0] + '\nreturn { parseTorrentInput, pickTorrentGguf, torrentStatusLine, base32ToHex, TORRENT_WEBRTC_TRACKERS, parseSelectOnly, padFileRangeLength, torrentStallHint, torrentWebSeedRewrite, torrentHfRepo, torrentSyntheticRepo, torrentRelPath, isOnnxRepoTorrent, pickOnnxDtype, torrentOnnxPlan };')();
+  torrentHfRepo, torrentSyntheticRepo, torrentRelPath, isOnnxRepoTorrent, pickOnnxDtype, torrentOnnxPlan, torrentNoSeedLine } =
+  new Function(block[0] + '\nreturn { parseTorrentInput, pickTorrentGguf, torrentStatusLine, base32ToHex, TORRENT_WEBRTC_TRACKERS, parseSelectOnly, padFileRangeLength, torrentStallHint, torrentWebSeedRewrite, torrentHfRepo, torrentSyntheticRepo, torrentRelPath, isOnnxRepoTorrent, pickOnnxDtype, torrentOnnxPlan, torrentNoSeedLine };')();
 
 // 1. Magnet links: hex and base32 info hashes, name, trackers, web seeds.
 const hex = 'c9e15763f722f23e98a29decdfae341b98d53056';
@@ -80,6 +80,12 @@ assert.match(torrentStallHint(bare, 'https:'), /neither a wss:\/\/ tracker nor a
 assert.match(torrentStallHint(bare, 'https:'), /plain http:\/\//);
 assert.doesNotMatch(torrentStallHint(bare, 'http:'), /plain http/);
 assert.doesNotMatch(torrentStallHint(pf, 'https:'), /neither/, 'xs= lets it start');
+assert.match(torrentStallHint(bare, 'https:'), /^No seeds found yet/, 'the message leads with no seeds');
+assert.match(torrentStallHint(pf, 'https:'), /huggingface\.co\/LiquidAI\/LFM2\.5-350M; paste a \.gguf/, 'a pirateface magnet names its Hugging Face repository');
+const pfOnnx = parseTorrentInput('magnet:?xt=urn:btih:74271c7f4cea3a5149eafd4bc13b248cbaf988ef&ws=https%3A%2F%2Fpirateface.co%2Fapi%2Fws%2FLiquidAI%2FLFM3-1.7B-ONNX%2Fabc%2F');
+assert.match(torrentStallHint(pfOnnx, 'https:'), /paste LiquidAI\/LFM3-1\.7B-ONNX into this box/);
+assert.equal(torrentNoSeedLine({ name: 'm.gguf', done: 52428800, total: 104857600, peers: 0 }),
+  'Torrent: m.gguf · 50% · no seeds online right now (0 peers, no data for 30 s). The download continues when someone shares this torrent; what has arrived is kept.');
 
 // 4. Progress line.
 assert.equal(

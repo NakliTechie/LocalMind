@@ -13784,13 +13784,23 @@ self.addEventListener('message', async (e) => {
       const m = /^https:\/\/pirateface\.co\/api\/ws\/([^/]+)\/([^/]+)\/([0-9a-f]{40})\/[^/]+\/(.+)$/.exec(String(url || ''));
       return m ? `https://huggingface.co/${m[1]}/${m[2]}/resolve/${m[3]}/${m[4]}` : null;
     }
+    // Shown when no file list has arrived after 30 s. It leads with what the user sees (no seeds), then why, then
+    // what to do: keep waiting, or load the same model from Hugging Face when the torrent mirrors a repository.
     function torrentStallHint(parsed, pageProtocol) {
-      const hints = ['A browser tab can reach only WebRTC peers (WebTorrent clients, wss:// trackers) and web seeds, and it needs a peer or an xs= link to a .torrent file to learn the file list.'];
+      const out = ['No seeds found yet: nobody is sharing this torrent where a browser can reach it right now. A browser connects only to WebRTC peers (other browser tabs and WebTorrent apps), not to ordinary BitTorrent clients, so a torrent with seeders elsewhere can still show none here.'];
       if (parsed && parsed.kind === 'magnet') {
-        if (!parsed.trackers.some((t) => /^wss:/i.test(t)) && !parsed.exactSources.length) hints.push('This magnet has neither a wss:// tracker nor an xs= link, so it cannot start in a browser.');
-        if (pageProtocol === 'https:' && parsed.webSeeds.some((w) => /^http:/i.test(w))) hints.push('Its web seed is plain http://, which an https page may not use.');
+        if (!parsed.trackers.some((t) => /^wss:/i.test(t)) && !parsed.exactSources.length) out.push('This magnet has neither a wss:// tracker nor an xs= link, so a browser peer cannot find it.');
+        if (pageProtocol === 'https:' && parsed.webSeeds.some((w) => /^http:/i.test(w))) out.push('Its web seed is plain http://, which an https page may not use.');
       }
-      return hints.join(' ');
+      out.push('LocalMind keeps waiting and starts as soon as a seed appears.');
+      const repo = parsed && parsed.kind === 'magnet' ? torrentHfRepo(parsed.webSeeds) : null;
+      if (repo) out.push(/onnx/i.test(repo) ? `To load it now, paste ${repo} into this box: it is the same model on Hugging Face.` : `The same files are on Hugging Face at huggingface.co/${repo}; paste a .gguf file's link from there to load it now.`);
+      return out.join(' ');
+    }
+    // Shown when a download has made no progress for 30 s.
+    function torrentNoSeedLine({ name, done, total, peers }) {
+      const pct = total ? Math.floor((done / total) * 100) : 0;
+      return `Torrent: ${name} · ${pct}% · no seeds online right now (${peers} peer${peers === 1 ? '' : 's'}, no data for 30 s). The download continues when someone shares this torrent; what has arrived is kept.`;
     }
     function torrentStatusLine({ name, done, total, speed, peers, webSeeds }) {
       const pct = total ? Math.floor((done / total) * 100) : 0;
@@ -13917,7 +13927,7 @@ self.addEventListener('message', async (e) => {
       }
       await new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
-          setCustomStatus('Torrent: still looking for the file list. ' + torrentStallHint(parsed, location.protocol) + ' Waiting…');
+          setCustomStatus('Torrent: ' + torrentStallHint(parsed, location.protocol));
         }, 30000);
         torrent.once('ready', () => { clearTimeout(timer); resolve(); });
         torrent.once('error', (e) => { clearTimeout(timer); reject(e instanceof Error ? e : new Error(String(e))); });
@@ -14063,11 +14073,16 @@ self.addEventListener('message', async (e) => {
       const fs = indices.map((i) => torrent.files[i]);
       fs.forEach((f) => f.select());
       const total = fs.reduce((a, f) => a + f.length, 0);
+      let lastDone = -1, lastMove = Date.now();
       await new Promise((resolve, reject) => {
         const tick = () => {
           if (isActive && !isActive()) return;   // the user switched models: keep downloading quietly
           const done = fs.reduce((a, f) => a + Math.min(f.downloaded, f.length), 0);
-          show(torrentStatusLine({ name, done, total, speed: torrent.downloadSpeed, peers: torrent.wires.filter((w) => w.type !== 'webSeed').length, webSeeds: torrent.wires.filter((w) => w.type === 'webSeed').length }), total ? Math.floor((done / total) * 100) : 100);
+          if (done !== lastDone) { lastDone = done; lastMove = Date.now(); }
+          const peers = torrent.wires.filter((w) => w.type !== 'webSeed').length;
+          const pct = total ? Math.floor((done / total) * 100) : 100;
+          if (Date.now() - lastMove > 30000) show(torrentNoSeedLine({ name, done, total, peers }), pct);
+          else show(torrentStatusLine({ name, done, total, speed: torrent.downloadSpeed, peers, webSeeds: torrent.wires.filter((w) => w.type === 'webSeed').length }), pct);
         };
         const check = () => { if (fs.every((f) => f.done || f.progress >= 1)) { clearInterval(iv); resolve(); } };
         const iv = setInterval(() => { tick(); check(); }, 1000);
