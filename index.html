@@ -13775,9 +13775,17 @@ self.addEventListener('message', async (e) => {
     function padFileRangeLength(url, range) {
       let path;
       try { path = decodeURIComponent(new URL(url).pathname); } catch { return null; }
-      if (!/\/\.pad\/\d+$/.test(path) && !/\/_____padding_file_\d+_[^/]*$/.test(path)) return null;
+      if (!/\/\.pad\/[^/]+$/.test(path) && !/\/_____padding_file_\d+_[^/]*$/.test(path)) return null;
       const m = /^bytes=(\d+)-(\d+)$/.exec(range || '');
       return m ? Number(m[2]) - Number(m[1]) + 1 : null;
+    }
+    // pirateface.co's web seeds (https://pirateface.co/api/ws/<owner>/<repo>/<revision>/) redirect to a plain-http
+    // server without CORS, which a page cannot read. Their torrents are Hugging Face repositories at a fixed revision
+    // (the site lists each file's source as huggingface.co/<owner>/<repo>/resolve/<revision>/<path>), so a request
+    // for <ws>/<torrent name>/<path> goes to that Hugging Face URL instead. Piece hashes still check every byte.
+    function torrentWebSeedRewrite(url) {
+      const m = /^https:\/\/pirateface\.co\/api\/ws\/([^/]+)\/([^/]+)\/([0-9a-f]{40})\/[^/]+\/(.+)$/.exec(String(url || ''));
+      return m ? `https://huggingface.co/${m[1]}/${m[2]}/resolve/${m[3]}/${m[4]}` : null;
     }
     function torrentStallHint(parsed, pageProtocol) {
       const hints = ['A browser tab can reach only WebRTC peers (WebTorrent clients, wss:// trackers) and web seeds, and it needs a peer or an xs= link to a .torrent file to learn the file list.'];
@@ -13822,8 +13830,9 @@ self.addEventListener('message', async (e) => {
       }
       return __wtClient;
     }
-    // Answer web-seed requests for BEP 47 pad files with zeros (see padFileRangeLength). Installed once, with the
-    // torrent client; every other request passes through unchanged.
+    // Answer web-seed requests for BEP 47 pad files with zeros (see padFileRangeLength) and send pirateface.co web-seed
+    // requests to Hugging Face (see torrentWebSeedRewrite). Installed once, with the torrent client; every other
+    // request passes through unchanged.
     function installPadFileFetch() {
       if (window.__lmPadFetch) return;
       const real = window.fetch.bind(window);
@@ -13834,6 +13843,8 @@ self.addEventListener('message', async (e) => {
           const h = new Headers((init && init.headers) || (input && input.headers) || {});
           const n = url ? padFileRangeLength(url, h.get('range')) : null;
           if (n != null) return Promise.resolve(new Response(new Uint8Array(n), { status: 206, headers: { 'Content-Length': String(n) } }));
+          const hf = url ? torrentWebSeedRewrite(url) : null;
+          if (hf) return real(hf, init);
         } catch {}
         return real(input, init);
       };

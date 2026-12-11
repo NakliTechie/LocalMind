@@ -8,8 +8,8 @@ import { readFile } from 'node:fs/promises';
 const src = await readFile(new URL('../index.html', import.meta.url), 'utf8');
 const block = /\/\/ TORRENT-GGUF[\s\S]*?\/\/ END TORRENT-GGUF/.exec(src);
 assert.ok(block, 'TORRENT-GGUF block missing from index.html');
-const { parseTorrentInput, pickTorrentGguf, torrentStatusLine, base32ToHex, TORRENT_WEBRTC_TRACKERS, parseSelectOnly, padFileRangeLength, torrentStallHint } =
-  new Function(block[0] + '\nreturn { parseTorrentInput, pickTorrentGguf, torrentStatusLine, base32ToHex, TORRENT_WEBRTC_TRACKERS, parseSelectOnly, padFileRangeLength, torrentStallHint };')();
+const { parseTorrentInput, pickTorrentGguf, torrentStatusLine, base32ToHex, TORRENT_WEBRTC_TRACKERS, parseSelectOnly, padFileRangeLength, torrentStallHint, torrentWebSeedRewrite } =
+  new Function(block[0] + '\nreturn { parseTorrentInput, pickTorrentGguf, torrentStatusLine, base32ToHex, TORRENT_WEBRTC_TRACKERS, parseSelectOnly, padFileRangeLength, torrentStallHint, torrentWebSeedRewrite };')();
 
 // 1. Magnet links: hex and base32 info hashes, name, trackers, web seeds.
 const hex = 'c9e15763f722f23e98a29decdfae341b98d53056';
@@ -57,10 +57,21 @@ assert.equal(pickTorrentGguf([]), -1);
 // 3b. BEP 47 pad files: zeros of the requested length; every other URL passes through.
 assert.equal(padFileRangeLength('https://seed.example/ws/LFM2.5-350M/.pad/262144', 'bytes=0-262143'), 262144);
 assert.equal(padFileRangeLength('http://127.0.0.1:8793/ws/x/.pad/100', 'bytes=10-19'), 10);
+assert.equal(padFileRangeLength('https://pirateface.co/api/ws/Qwen/Qwen3-0.6B-GGUF/23749fefcc72300e3a2ad315e1317431b06b590a/Qwen3-0.6B-GGUF/.pad/2-184672', 'bytes=0-184671'), 184672, 'pirateface names pads <n>-<length>');
 assert.equal(padFileRangeLength('https://seed.example/ws/x/_____padding_file_3_if%20you%20see%20this', 'bytes=0-9'), 10);
 assert.equal(padFileRangeLength('https://seed.example/ws/x/model.gguf', 'bytes=0-9'), null);
 assert.equal(padFileRangeLength('https://seed.example/ws/x/.pad/100', null), null, 'no range: not a web-seed piece request');
 assert.equal(padFileRangeLength('not a url', 'bytes=0-9'), null);
+
+// 3b2. pirateface.co web seeds go to the Hugging Face file at the same revision; nothing else is rewritten.
+const rev = '23749fefcc72300e3a2ad315e1317431b06b590a';
+assert.equal(torrentWebSeedRewrite(`https://pirateface.co/api/ws/Qwen/Qwen3-0.6B-GGUF/${rev}/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf`),
+  `https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/${rev}/Qwen3-0.6B-Q8_0.gguf`);
+assert.equal(torrentWebSeedRewrite(`https://pirateface.co/api/ws/LiquidAI/LFM2.5-350M-GGUF/${rev}/name/qad/config.json`),
+  `https://huggingface.co/LiquidAI/LFM2.5-350M-GGUF/resolve/${rev}/qad/config.json`, 'sub-folders keep their path');
+assert.equal(torrentWebSeedRewrite(`https://pirateface.co/api/ws/Qwen/Qwen3-0.6B-GGUF/${rev}/`), null, 'the bare seed URL is not a file');
+assert.equal(torrentWebSeedRewrite('https://huggingface.co/x/resolve/main/m.gguf'), null);
+assert.equal(torrentWebSeedRewrite('https://evil.example/api/ws/a/b/' + rev + '/n/f'), null);
 
 // 3c. Stall hints name what a magnet lacks.
 const bare = parseTorrentInput('magnet:?xt=urn:btih:74271c7f4cea3a5149eafd4bc13b248cbaf988ef&tr=udp%3A%2F%2Ft%3A1&ws=http%3A%2F%2F1.2.3.4%2F');
