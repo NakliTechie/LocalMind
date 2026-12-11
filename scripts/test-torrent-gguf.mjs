@@ -9,8 +9,8 @@ const src = await readFile(new URL('../index.html', import.meta.url), 'utf8');
 const block = /\/\/ TORRENT-GGUF[\s\S]*?\/\/ END TORRENT-GGUF/.exec(src);
 assert.ok(block, 'TORRENT-GGUF block missing from index.html');
 const { parseTorrentInput, pickTorrentGguf, torrentStatusLine, base32ToHex, TORRENT_WEBRTC_TRACKERS, parseSelectOnly, padFileRangeLength, torrentStallHint, torrentWebSeedRewrite,
-  torrentHfRepo, torrentSyntheticRepo, torrentRelPath, isOnnxRepoTorrent, pickOnnxDtype, torrentOnnxPlan, torrentNoSeedLine } =
-  new Function(block[0] + '\nreturn { parseTorrentInput, pickTorrentGguf, torrentStatusLine, base32ToHex, TORRENT_WEBRTC_TRACKERS, parseSelectOnly, padFileRangeLength, torrentStallHint, torrentWebSeedRewrite, torrentHfRepo, torrentSyntheticRepo, torrentRelPath, isOnnxRepoTorrent, pickOnnxDtype, torrentOnnxPlan, torrentNoSeedLine };')();
+  torrentHfRepo, torrentSyntheticRepo, torrentRelPath, isOnnxRepoTorrent, pickOnnxDtype, torrentOnnxPlan, torrentNoSeedLine, torrentFileListUrl } =
+  new Function(block[0] + '\nreturn { parseTorrentInput, pickTorrentGguf, torrentStatusLine, base32ToHex, TORRENT_WEBRTC_TRACKERS, parseSelectOnly, padFileRangeLength, torrentStallHint, torrentWebSeedRewrite, torrentHfRepo, torrentSyntheticRepo, torrentRelPath, isOnnxRepoTorrent, pickOnnxDtype, torrentOnnxPlan, torrentNoSeedLine, torrentFileListUrl };')();
 
 // 1. Magnet links: hex and base32 info hashes, name, trackers, web seeds.
 const hex = 'c9e15763f722f23e98a29decdfae341b98d53056';
@@ -121,5 +121,13 @@ const repoFiles = [
 const plan = torrentOnnxPlan(repoFiles, ['config.json', 'onnx/model_q4f16.onnx', 'onnx/model_q4f16.onnx_data', 'generation_config.json']);
 assert.deepEqual(plan, { indices: [0, 2, 3, 4, 5], missing: [] }, 'the q4f16 files plus small files; no pad, fp16 or safetensors; an absent optional config is not missing');
 assert.deepEqual(torrentOnnxPlan(repoFiles, ['config.json', 'onnx/model_q4.onnx']).missing, ['onnx/model_q4.onnx']);
+
+// Lodessa file-list service: only for a magnet with no xs= link that mirrors a Hugging Face repository.
+const pfMag = 'magnet:?xt=urn:btih:d7192b394e63b95757e75d6d59a8f931aa079515&tr=udp%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&ws=https%3A%2F%2Fpirateface.co%2Fapi%2Fws%2FQwen%2FQwen3-0.6B-GGUF%2F23749fefcc72300e3a2ad315e1317431b06b590a%2F';
+assert.equal(torrentFileListUrl('https://l.example/', pfMag, parseTorrentInput(pfMag)), 'https://l.example/v1/torrent?magnet=' + encodeURIComponent(pfMag));
+assert.equal(torrentFileListUrl('https://l.example', pfMag + '&xs=https%3A%2F%2Fx%2Fa.torrent', parseTorrentInput(pfMag + '&xs=https%3A%2F%2Fx%2Fa.torrent')), null, 'an xs= link is used directly');
+const plainMag = 'magnet:?xt=urn:btih:d7192b394e63b95757e75d6d59a8f931aa079515&tr=wss%3A%2F%2Ftracker.webtorrent.dev';
+assert.equal(torrentFileListUrl('https://l.example', plainMag, parseTorrentInput(plainMag)), null, 'no mirrored repository, no service call');
+assert.equal(torrentFileListUrl('https://l.example', 'https://x/a.torrent', parseTorrentInput('https://x/a.torrent')), null);
 
 console.log('torrent-gguf: all checks passed');

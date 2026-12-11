@@ -13857,6 +13857,16 @@ self.addEventListener('message', async (e) => {
       const missing = modelFiles.filter((p) => ONNX_WEIGHT_RE.test(p) && !have.has(p));
       return { indices, missing };
     }
+    // A browser can reach only WebRTC peers and web seeds, so a magnet with no xs= link and no browser peer never gets
+    // its file list. For a magnet that mirrors a Hugging Face repository, the Lodessa service joins the ordinary swarm,
+    // fetches only the file list (never file data) and returns it as a .torrent; the files still come from the web seed.
+    // → the service URL for this magnet, or null when the magnet already has a way in or mirrors no repository.
+    const LODESSA_URL = 'https://lodessa.naklitechie.com';
+    function torrentFileListUrl(base, src, parsed) {
+      if (!base || typeof src !== 'string' || !parsed || parsed.kind !== 'magnet') return null;
+      if (parsed.exactSources.length || !torrentHfRepo(parsed.webSeeds)) return null;
+      return base.replace(/\/+$/, '') + '/v1/torrent?magnet=' + encodeURIComponent(src);
+    }
     // END TORRENT-GGUF
 
     // Torrent driver (page only: WebRTC does not exist in workers). WebTorrent 3 loads on first use, and in this
@@ -13916,12 +13926,27 @@ self.addEventListener('message', async (e) => {
 
     // Open the torrent (or reuse the one this tab already has) and wait for its file list. src: a magnet string, a
     // .torrent URL, or .torrent bytes. On first open every file is deselected; callers select what they need.
+    // The .torrent bytes from Lodessa (see torrentFileListUrl), or null so the caller falls back to the magnet itself.
+    // localStorage 'localmind.lodessaUrl' points it at another instance (a local one while testing).
+    async function torrentFileList(src, parsed) {
+      let base = LODESSA_URL;
+      try { base = localStorage.getItem('localmind.lodessaUrl') || base; } catch {}
+      const url = torrentFileListUrl(base, src, parsed);
+      if (!url) return null;
+      setCustomStatus('Torrent: reading the file list…');
+      try {
+        const r = await fetch(url, { signal: AbortSignal.timeout(75000) });
+        if (!r.ok) return null;
+        return new Uint8Array(await r.arrayBuffer());
+      } catch { return null; }
+    }
     async function openTorrent(src, parsed) {
       const client = await torrentClient();
       if (parsed && parsed.infoHash && torrentLive.has(parsed.infoHash)) return torrentLive.get(parsed.infoHash);
       let torrent;
+      const listed = await torrentFileList(src, parsed);
       try {
-        torrent = client.add(src, { rootDir: torrentRootDir(), store: __wtStore, announce: TORRENT_WEBRTC_TRACKERS });
+        torrent = client.add(listed || src, { rootDir: torrentRootDir(), store: __wtStore, announce: TORRENT_WEBRTC_TRACKERS });
       } catch (e) {
         const dup = /duplicate torrent ([0-9a-f]{40})/i.exec((e && e.message) || '');
         if (dup && torrentLive.has(dup[1].toLowerCase())) return torrentLive.get(dup[1].toLowerCase());
